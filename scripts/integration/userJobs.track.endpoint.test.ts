@@ -74,6 +74,20 @@ const toUserJobTechnical = (payload: any) =>
             `${left.competenciesFamilyId}:${left.level}`.localeCompare(`${right.competenciesFamilyId}:${right.level}`)
         );
 
+const toKiviatTechnical = (rows: any[]) =>
+    rows
+        .map((row: any) => ({
+            id: row.id,
+            competenciesFamilyId: row.competenciesFamilyId,
+            level: row.level,
+            radarScore0to5: row.radarScore0to5,
+        }))
+        .sort((left: any, right: any) =>
+            `${left.competenciesFamilyId}:${left.level}:${left.id}`.localeCompare(
+                `${right.competenciesFamilyId}:${right.level}:${right.id}`,
+            )
+        );
+
 test("User job track endpoints enforce ownership and track transitions", async (t) => {
     assert.ok(context.catalog, "Catalog fixtures are required for userJobs track tests");
     const catalog = context.catalog;
@@ -312,6 +326,46 @@ test("User job track endpoints enforce ownership and track transitions", async (
         );
         assert.deepEqual(toJobDefaultsTechnical(english), toJobDefaultsTechnical(french));
         assert.deepEqual(toUserJobTechnical(english), toUserJobTechnical(french));
+
+        const currentEnglishResponse = await context.harness.requestJson("/api/userJobs/current", {
+            headers: {
+                Authorization: `Bearer ${jobSession.accessToken}`,
+                "Accept-Language": "en",
+            },
+        });
+        const currentFrenchResponse = await context.harness.requestJson("/api/userJobs/current", {
+            headers: {
+                Authorization: `Bearer ${jobSession.accessToken}`,
+                "Accept-Language": "fr",
+            },
+        });
+
+        assert.equal(currentEnglishResponse.status, 200);
+        assert.equal(currentFrenchResponse.status, 200);
+        assert.deepEqual(
+            toKiviatTechnical(currentEnglishResponse.body?.data?.job?.kiviats ?? []),
+            toKiviatTechnical(currentFrenchResponse.body?.data?.job?.kiviats ?? []),
+        );
+        assert.ok((currentFrenchResponse.body?.data?.job?.kiviats ?? []).every((row: any) => LEVELS.includes(row.level)));
+
+        const jobDetailsEnglishResponse = await context.harness.requestJson(`/api/jobs/${catalog.primaryJob.id}`, {
+            headers: {
+                "Accept-Language": "en",
+            },
+        });
+        const jobDetailsFrenchResponse = await context.harness.requestJson(`/api/jobs/${catalog.primaryJob.id}`, {
+            headers: {
+                "Accept-Language": "fr",
+            },
+        });
+
+        assert.equal(jobDetailsEnglishResponse.status, 200);
+        assert.equal(jobDetailsFrenchResponse.status, 200);
+        assert.deepEqual(
+            toKiviatTechnical(jobDetailsEnglishResponse.body?.data?.kiviats ?? []),
+            toKiviatTechnical(jobDetailsFrenchResponse.body?.data?.kiviats ?? []),
+        );
+        assert.ok((jobDetailsFrenchResponse.body?.data?.kiviats ?? []).every((row: any) => LEVELS.includes(row.level)));
 
         for (const payload of [english, french]) {
             const familyIds = payload.kiviats.families.map((family: any) => family.id);

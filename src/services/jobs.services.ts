@@ -231,19 +231,6 @@ export const getJobDetails = async (jobId: string, lang: string = 'en') => {
         }),
     );
 
-    // Localiser les Kiviats
-    const localizedKiviats = await Promise.all(
-        job.kiviats.map(async (kiviat) => {
-            return await resolveFields({
-                entity: 'JobKiviat',
-                entityId: kiviat.id,
-                fields: ['level'],
-                lang,
-                base: kiviat,
-            });
-        }),
-    );
-
     return {
         id: localizedJob.id,
         scope: 'JOB',
@@ -251,7 +238,7 @@ export const getJobDetails = async (jobId: string, lang: string = 'en') => {
         jobFamily: localizedJobFamily,
         competenciesFamilies: localizedFamilies,
         competencies: localizedCompetencies,
-        kiviats: localizedKiviats,
+        kiviats: job.kiviats,
     };
 };
 

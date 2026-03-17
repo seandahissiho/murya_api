@@ -439,7 +439,6 @@ export async function getCurrentUserJob(userId: any, lang: string = 'en') {
 
     const competencyFamilyIds = new Set<string>();
     const jobIds = new Set<string>();
-    const jobKiviatIds = new Set<string>();
     let jobFamilyId: string | null = null;
 
     for (const k of userJob.kiviats) {
@@ -456,9 +455,6 @@ export async function getCurrentUserJob(userId: any, lang: string = 'en') {
             if (k?.competenciesFamily?.id) {
                 competencyFamilyIds.add(k.competenciesFamily.id);
             }
-            if (k?.id) {
-                jobKiviatIds.add(k.id);
-            }
         }
     } else if (userJob.scope === UserJobScope.JOB_FAMILY) {
         if (userJob.jobFamily?.id) {
@@ -474,7 +470,6 @@ export async function getCurrentUserJob(userId: any, lang: string = 'en') {
     const [
         competencyFamilyTranslations,
         jobTranslations,
-        jobKiviatTranslations,
         jobFamilyTranslations,
     ] = await Promise.all([
         getTranslationsMap({
@@ -487,12 +482,6 @@ export async function getCurrentUserJob(userId: any, lang: string = 'en') {
             entity: 'Job',
             entityIds: Array.from(jobIds),
             fields: ['title', 'description'],
-            lang,
-        }),
-        getTranslationsMap({
-            entity: 'JobKiviat',
-            entityIds: Array.from(jobKiviatIds),
-            fields: ['level'],
             lang,
         }),
         getTranslationsMap({
@@ -532,13 +521,7 @@ export async function getCurrentUserJob(userId: any, lang: string = 'en') {
                 ['name', 'description'],
                 competencyFamilyTranslations,
             );
-            const localizedKiviat = applyTranslations(
-                k,
-                k.id,
-                ['level'],
-                jobKiviatTranslations,
-            );
-            return {...localizedKiviat, competenciesFamily: localizedFamily};
+            return {...k, competenciesFamily: localizedFamily};
         });
 
         return {...userJob, job: {...localizedJob, kiviats: localizedJobKiviats}, kiviats};
