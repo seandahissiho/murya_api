@@ -3,6 +3,7 @@ import {CompetencyType, Level, UserQuizStatus} from "@prisma/client";
 import OpenAI from "openai";
 import {GoogleGenAI} from "@google/genai";
 import {realtimeBus} from "../realtime/realtimeBus";
+import {getOwnedUserJobOrThrow} from "./user_jobs.services";
 
 const getOpenAIClient = () => {
     const apiKey = process.env.OPENAI_API_KEY;
@@ -240,16 +241,15 @@ const getLastQuizForUserJob = async (userJobId: string) => {
 };
 
 export const generateMarkdownArticleForLastQuiz = async (userJobId: string, userId: string, lang?: string): Promise<any> => {
-    const lastUserQuiz = await getLastQuizForUserJob(userJobId);
+    const userJob = await getOwnedUserJobOrThrow(userId, userJobId, {
+        select: {id: true, jobFamily: true},
+    });
+
+    const lastUserQuiz = await getLastQuizForUserJob(userJob.id);
 
     if (!lastUserQuiz) {
         return "Aucun quiz complété trouvé pour ce poste.";
     }
-
-    const userJob = await prisma.userJob.findUnique({
-        where: {id: userJobId},
-        select: {jobFamily: true},
-    });
 
     const globalSummary: GlobalQuizSummary = {
         quizTitle: lastUserQuiz.quiz.title ?? "Évaluation",
@@ -309,7 +309,7 @@ export const generateMarkdownArticleForLastQuiz = async (userJobId: string, user
     }
 
     await saveLearningResourceFromArticle(
-        userJobId,
+        userJob.id,
         userId,
         article,
         quizContext,
@@ -319,7 +319,7 @@ export const generateMarkdownArticleForLastQuiz = async (userJobId: string, user
 
     return await prisma.learningResource.findFirst({
         where: {
-            userJobId,
+            userJobId: userJob.id,
             type: "ARTICLE",
             source: "AI_GENERATED",
         },

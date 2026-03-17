@@ -6,6 +6,23 @@ export type EntityConfig = {
     where?: Record<string, any>;
 };
 
+export type TranslationGapCategory = "excluded" | "requires-schema-change";
+
+export type TranslationGap = {
+    entity: string;
+    category: TranslationGapCategory;
+    reason: string;
+};
+
+export const TRANSLATABLE_FIELD_CANDIDATES = [
+    "name",
+    "title",
+    "description",
+    "text",
+    "content",
+    "redeemInstructions",
+] as const;
+
 export const ENTITY_CONFIGS: EntityConfig[] = [
     { entity: "Job", model: "job", idField: "id", fields: ["title", "description"] },
     { entity: "JobFamily", model: "jobFamily", idField: "id", fields: ["name", "description"] },
@@ -26,5 +43,38 @@ export const ENTITY_CONFIGS: EntityConfig[] = [
         idField: "id",
         fields: ["title", "description", "content"],
         where: { source: { in: ["SYSTEM_DEFAULT", "AI_GENERATED"] } },
+    },
+];
+
+export const TRANSLATION_GAPS: TranslationGap[] = [
+    {
+        entity: "Company",
+        category: "excluded",
+        reason: "Tenant-owned company profiles are not auto-translated by default. Add them explicitly if multilingual company content becomes a product requirement.",
+    },
+    {
+        entity: "Address",
+        category: "excluded",
+        reason: "Postal address data is canonical reference data and should not be machine-translated.",
+    },
+    {
+        entity: "Notification",
+        category: "excluded",
+        reason: "Notification copy should generally be written directly in the recipient language when the notification is created.",
+    },
+    {
+        entity: "Role",
+        category: "excluded",
+        reason: "Current role labels act as system labels. Add them explicitly if they become localized UI copy.",
+    },
+    {
+        entity: "Country",
+        category: "requires-schema-change",
+        reason: "The primary key is isoCode, but Translation.entityId currently only accepts UUID values.",
+    },
+    {
+        entity: "Language",
+        category: "requires-schema-change",
+        reason: "The primary key is code, but Translation.entityId currently only accepts UUID values.",
     },
 ];

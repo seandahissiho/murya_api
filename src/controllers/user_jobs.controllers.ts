@@ -4,6 +4,7 @@ import {getSingleParam, sendResponse} from "../utils/helpers";
 import {generateMarkdownArticleForLastQuiz} from "../services/generateMarkdownArticleForLastQuiz";
 import {detectLanguage} from "../middlewares/i18n";
 import {MURYA_ERROR} from "../constants/errorCodes";
+import {sendHandledError} from "../utils/serviceError";
 
 // 👉 Optionnel : validation simple de format
 const LOCAL_DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/;
@@ -51,10 +52,7 @@ export const setCurrentUserJob = async (req: Request, res: Response, next: NextF
 
         return sendResponse(res, 200, {data: userJob});
     } catch (err) {
-        console.error('setCurrentUserJob error:', err);
-        return sendResponse(res, 500, {
-            code: MURYA_ERROR.INTERNAL_ERROR,
-        });
+        return sendHandledError(res, err, 'setCurrentUserJob error:');
     }
 }
 
@@ -78,33 +76,31 @@ export const setCurrentUserJobFamily = async (req: Request, res: Response, next:
 
         return sendResponse(res, 200, {data: userJob});
     } catch (err) {
-        console.error('setCurrentUserJobFamily error:', err);
-        return sendResponse(res, 500, {
-            code: MURYA_ERROR.INTERNAL_ERROR,
-        });
+        return sendHandledError(res, err, 'setCurrentUserJobFamily error:');
     }
 }
 
 export const updateUserJobFamilySelection = async (req: Request, res: Response, next: NextFunction) => {
     try {
+        const userId = (req as any).user?.userId;
         const userJobId = getSingleParam(req.params.userJobId);
         const selectedJobIds = req.body?.selectedJobIds;
 
         if (!userJobId) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
+        if (!userId) {
+            return sendResponse(res, 401, {code: MURYA_ERROR.AUTH_REQUIRED});
+        }
         if (!Array.isArray(selectedJobIds)) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
 
-        const selections = await jobService.updateUserJobFamilySelection(userJobId, selectedJobIds);
+        const selections = await jobService.updateUserJobFamilySelection(userId, userJobId, selectedJobIds);
 
         return sendResponse(res, 200, {data: selections});
     } catch (err) {
-        console.error('updateUserJobFamilySelection error:', err);
-        return sendResponse(res, 500, {
-            code: MURYA_ERROR.INTERNAL_ERROR,
-        });
+        return sendHandledError(res, err, 'updateUserJobFamilySelection error:');
     }
 }
 
@@ -184,10 +180,7 @@ export const getCompetencyFamilyDetailsForUserJob = async (req: Request, res: Re
 
         return sendResponse(res, 200, {data: details});
     } catch (err) {
-        console.error('getCompetencyFamilyDetailsForUserJob error:', err);
-        return sendResponse(res, 500, {
-            code: MURYA_ERROR.INTERNAL_ERROR,
-        });
+        return sendHandledError(res, err, 'getCompetencyFamilyDetailsForUserJob error:');
     }
 }
 
@@ -205,16 +198,13 @@ export const retrieveDailyQuizForJob = async (req: Request, res: Response, next:
         }
 
         const quiz = await jobService.retrieveDailyQuizForJob(jobId, userId, await detectLanguage(req));
-        if (!quiz) {
+        if (quiz === undefined) {
             return sendResponse(res, 404, {code: MURYA_ERROR.NOT_FOUND});
         }
 
         return sendResponse(res, 200, {data: quiz});
     } catch (err) {
-        console.error('retrieveDailyQuizForJob error:', err);
-        return sendResponse(res, 500, {
-            code: MURYA_ERROR.INTERNAL_ERROR,
-        });
+        return sendHandledError(res, err, 'retrieveDailyQuizForJob error:');
     }
 }
 
@@ -304,10 +294,7 @@ export const listLearningResourcesForUserJob = async (req: Request, res: Respons
         const resources = await jobService.listLearningResourcesForUserJob(userJobId, userId, await detectLanguage(req));
         return sendResponse(res, 200, {data: resources});
     } catch (err) {
-        console.error('listLearningResourcesForUserJob error:', err);
-        return sendResponse(res, 500, {
-            code: MURYA_ERROR.INTERNAL_ERROR,
-        });
+        return sendHandledError(res, err, 'listLearningResourcesForUserJob error:');
     }
 };
 
@@ -361,13 +348,13 @@ export const getUserJobCompetencyProfileHandler = async (req: Request, res: Resp
         if (!userJobId) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
+        if (!userId) {
+            return sendResponse(res, 401, {code: MURYA_ERROR.AUTH_REQUIRED});
+        }
         const profile = await jobService.getUserJobCompetencyProfile(userId, userJobId, await detectLanguage(req));
         sendResponse(res, 200, {data: profile});
     } catch (e: any) {
-        console.error(e);
-        sendResponse(res, 500, {
-            code: MURYA_ERROR.INTERNAL_ERROR,
-        });
+        return sendHandledError(res, e, 'getUserJobCompetencyProfileHandler error:');
     }
 };
 
@@ -431,9 +418,6 @@ export const generateMarkdownArticleForLastQuiz2 = async (req: Request, res: Res
         const article = await generateMarkdownArticleForLastQuiz(userJobId, userId, lang);
         return sendResponse(res, 200, {data: article});
     } catch (err) {
-        console.error('generateMarkdownArticleForLastQuiz error:', err);
-        return sendResponse(res, 500, {
-            code: MURYA_ERROR.INTERNAL_ERROR,
-        });
+        return sendHandledError(res, err, 'generateMarkdownArticleForLastQuiz error:');
     }
 };

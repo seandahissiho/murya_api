@@ -9,6 +9,12 @@ const SALT_ROUNDS = 10;
 const ACCESS_TOKEN_EXPIRY = "8h";
 const REFRESH_TOKEN_EXPIRY = "14d";
 
+const ensureUserIsActive = (user: { isActive: boolean }) => {
+    if (!user.isActive) {
+        throw new Error('Votre compte n\'est pas activé');
+    }
+};
+
 async function getDefaultRole() {
     const role = await prisma.role.findFirst({
         where: {name: "UNIDENTIFIED"},
@@ -102,6 +108,8 @@ export const login = async (
         }
     }
 
+    ensureUserIsActive(user);
+
     const access_token = jwt.sign(
         {userId: user.id, userRole: user.roleId, isAdmin: user.isAdmin},
         process.env.JWT_SECRET as string,
@@ -156,10 +164,6 @@ export const retrieve = async (userId: string): Promise<User | null> => {
     return user;
 }
 
-async function checkEmailExistsAndIsActive(param: any) {
-    return true;
-}
-
 export const refresh = async (refreshToken: string): Promise<{ access_token: string; user: User; refresh_token: string }> => {
     const payload: any = jwt.verify(
         refreshToken,
@@ -177,10 +181,7 @@ export const refresh = async (refreshToken: string): Promise<{ access_token: str
         throw new Error('Token de rafraîchissement invalide');
     }
 
-    const isValid = await checkEmailExistsAndIsActive(user?.email || "");
-    if (!isValid) {
-        throw new Error('Votre compte n\'est pas activé');
-    }
+    ensureUserIsActive(user);
 
     const newAccessToken = jwt.sign(
         {userId: user.id, userRole: user.role.id, isAdmin: user.isAdmin},

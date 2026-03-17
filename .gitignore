@@ -11,3 +11,4 @@ dist/
 /local_dump.sql
 /murya.dump
 /murya.sql
+/artifacts/test-timings/

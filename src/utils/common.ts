@@ -6,7 +6,31 @@ import {prisma} from "../config/db";
 import {permissions_action, permissions_entity} from "@prisma/client";
 import {sendResponse} from "./helpers";
 import {MURYA_ERROR} from "../constants/errorCodes";
+import {ServiceError} from "./serviceError";
 
+type JwtActorPayload = {
+    userId?: string;
+    userRole?: string;
+    isAdmin?: boolean;
+};
+
+const buildActorPermissions = (
+    permissions: Array<{ entity: permissions_entity; action: permissions_action }>,
+) => permissions.map(({entity, action}) => ({entity, action}));
+
+export const assertSelfOrAdmin = (req: Request, targetUserId: string) => {
+    const actor = req.user;
+
+    if (!actor?.userId) {
+        throw new ServiceError("Authentification requise.", 401, MURYA_ERROR.AUTH_REQUIRED);
+    }
+
+    if (actor.userId !== targetUserId && !actor.isAdmin) {
+        throw new ServiceError("Accès refusé.", 403, MURYA_ERROR.FORBIDDEN);
+    }
+
+    return targetUserId;
+};
 
 export const authenticateToken = async (
         req: Request,
@@ -22,11 +46,11 @@ export const authenticateToken = async (
         }
 
         try {
-            (req as any).user = jwt.verify(token, process.env.JWT_SECRET as string);
+            const decoded = jwt.verify(token, process.env.JWT_SECRET as string) as JwtActorPayload;
 
             // Check if the user exists in the database
-            const userId = (req as any).user.userId;
-            const userRoleId = (req as any).user.userRole;
+            const userId = decoded.userId;
+            const userRoleId = decoded.userRole;
 
             if (!userId || !userRoleId) {
                 return sendResponse(res, 401, {
@@ -36,9 +60,18 @@ export const authenticateToken = async (
 
             const user = await prisma.user.findUnique({
                 where: {id: userId},
-                include: {
+                select: {
+                    id: true,
+                    roleId: true,
+                    isAdmin: true,
+                    isActive: true,
+                    preferredLangCode: true,
+                    companies: {
+                        select: {companyId: true},
+                    },
                     role: {
-                        include: {
+                        select: {
+                            id: true,
                             permissions: {
                                 select: {entity: true, action: true},
                             },
@@ -72,6 +105,15 @@ export const authenticateToken = async (
                 });
             }
 
+            req.user = {
+                userId: user.id,
+                userRole: user.role.id,
+                isAdmin: user.isAdmin,
+                preferredLangCode: user.preferredLangCode,
+                companyIds: user.companies.map((membership) => membership.companyId),
+                permissions: buildActorPermissions(user.role.permissions),
+            };
+
             next();
         } catch
             (error) {
@@ -89,34 +131,16 @@ export const checkPermissions = (
     }[],
 ) => {
     return async (req: Request, res: Response, next: NextFunction) => {
-        const userId = (req as any)?.user?.userId;
-
-        if (!userId)
+        const actor = req.user;
+        if (!actor?.userId)
             return sendResponse(res, 401, {
                 code: MURYA_ERROR.AUTH_REQUIRED,
             });
 
         try {
-            const user = await prisma.user.findUnique({
-                where: {id: userId},
-                include: {
-                    role: {
-                        include: {
-                            permissions: {
-                                select: {entity: true, action: true},
-                            },
-                        },
-                    },
-                },
-            });
+            if (actor.isAdmin) return next();
 
-            if (!user)
-                return sendResponse(res, 404, {
-                    code: MURYA_ERROR.NOT_FOUND,
-                });
-            if (user.isAdmin) return next();
-
-            const userPermissions = user.role!.permissions.reduce(
+            const userPermissions = actor.permissions.reduce(
                 (acc, {entity, action}) => {
                     let entityObj = acc.find((e) => e.entity === entity);
                     if (!entityObj) {
@@ -163,19 +187,15 @@ export const checkPermissions = (
 };
 
 export const requireAdmin = async (req: Request, res: Response, next: NextFunction) => {
-    const userId = (req as any)?.user?.userId;
-    if (!userId) {
+    const actor = req.user;
+    if (!actor?.userId) {
         return sendResponse(res, 401, {
             code: MURYA_ERROR.AUTH_REQUIRED,
         });
     }
 
     try {
-        const user = await prisma.user.findUnique({
-            where: {id: userId},
-            select: {isAdmin: true},
-        });
-        if (!user?.isAdmin) {
+        if (!actor.isAdmin) {
             return sendResponse(res, 403, {
                 code: MURYA_ERROR.FORBIDDEN,
             });

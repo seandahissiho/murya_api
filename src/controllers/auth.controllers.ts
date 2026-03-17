@@ -51,7 +51,16 @@ export const register = async (req: Request<any, any, RegisterDto>, res: Respons
                 data: {access_token, refresh_token}
             }
         );
-    } catch (err) {
+    } catch (err: any) {
+        if (err?.code === "P2002") {
+            return sendResponse(
+                res,
+                409,
+                {
+                    code: MURYA_ERROR.CONFLICT,
+                },
+            );
+        }
         sendResponse(
             res,
             500,

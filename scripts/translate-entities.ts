@@ -5,6 +5,10 @@ import OpenAI from "openai";
 import { prisma } from "../src/config/db";
 import { upsertTranslationsBulk } from "../src/i18n/upsert";
 import { ENTITY_CONFIGS, EntityConfig } from "./i18n-translation-config";
+import {
+    buildTranslationConfigAuditReport,
+    printTranslationConfigAuditSummary,
+} from "./translation-config-audit-lib";
 
 type TranslationTask = {
     key: string;
@@ -14,8 +18,6 @@ type TranslationTask = {
     langCode: string;
     text: string;
 };
-
- 
 
 const program = new Command();
 program
@@ -49,6 +51,9 @@ const onlyEntities = options.only
 
 const dbBatchSize = Math.max(1, Number.parseInt(options.batchSize, 10) || 200);
 const translateBatchSize = Math.max(1, Number.parseInt(options.translateBatch, 10) || 20);
+const auditReport = buildTranslationConfigAuditReport();
+printTranslationConfigAuditSummary(auditReport);
+console.log("");
 
 const modelName =
     (options.model as string | undefined) ||
@@ -166,7 +171,8 @@ async function processEntity(config: EntityConfig, dryRun: boolean, force: boole
 
     let cursor: string | undefined = undefined;
     let processed = 0;
-    let created = 0;
+    let prepared = 0;
+    let persisted = 0;
 
     while (true) {
         const rows: any[] = await model.findMany({
@@ -258,8 +264,8 @@ async function processEntity(config: EntityConfig, dryRun: boolean, force: boole
         }
 
         if (dryRun) {
-            created += newRows.length;
-            console.log(`- batch: ${rows.length} rows, ${newRows.length} translations (dry-run)`);
+            prepared += newRows.length;
+            console.log(`- batch: ${rows.length} rows, ${newRows.length} translations prepared (dry-run)`);
             continue;
         }
 
@@ -267,19 +273,30 @@ async function processEntity(config: EntityConfig, dryRun: boolean, force: boole
         for (const group of upsertChunks) {
             if (force) {
                 await upsertTranslationsBulk(group);
+                persisted += group.length;
             } else {
-                await prisma.translation.createMany({
+                const result = await prisma.translation.createMany({
                     data: group,
                     skipDuplicates: true,
                 });
+                persisted += result.count;
             }
         }
 
-        created += newRows.length;
-        console.log(`- batch: ${rows.length} rows, ${newRows.length} translations saved`);
+        prepared += newRows.length;
+        console.log(
+            `- batch: ${rows.length} rows, ${newRows.length} translations prepared, ${persisted} persisted so far`,
+        );
     }
 
-    console.log(`Completed ${config.entity}: ${processed} rows scanned, ${created} translations queued.`);
+    if (dryRun) {
+        console.log(`Completed ${config.entity}: ${processed} rows scanned, ${prepared} translations prepared (dry-run).`);
+        return;
+    }
+
+    console.log(
+        `Completed ${config.entity}: ${processed} rows scanned, ${prepared} translations prepared, ${persisted} persisted.`,
+    );
 }
 
 async function main() {

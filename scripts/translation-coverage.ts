@@ -3,6 +3,10 @@ import "dotenv/config";
 import { Command } from "commander";
 import { prisma } from "../src/config/db";
 import { ENTITY_CONFIGS } from "./i18n-translation-config";
+import {
+    buildTranslationConfigAuditReport,
+    printTranslationConfigAuditSummary,
+} from "./translation-config-audit-lib";
 
 type MissingRow = {
     entity: string;
@@ -43,6 +47,10 @@ const onlyEntities = options.only
 const dbBatchSize = Math.max(1, Number.parseInt(options.batchSize, 10) || 200);
 const limitMissing = Math.max(0, Number.parseInt(options.limitMissing, 10) || 0);
 const includeSourceText = Boolean(options.sourceText);
+
+const auditReport = buildTranslationConfigAuditReport();
+printTranslationConfigAuditSummary(auditReport);
+console.log("");
 
 const cleanText = (value: unknown): string => {
     if (value === null || value === undefined) return "";

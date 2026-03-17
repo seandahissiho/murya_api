@@ -62,26 +62,6 @@ const withTimeout = async <T>(task: () => Promise<T>, timeoutMs: number): Promis
     }
 };
 
-const buildUserAccessWhere = async (userId: string): Promise<Prisma.UserWhereInput> => {
-    const companyMemberships = await prisma.companyUser.findMany({
-        where: {userId},
-        select: {companyId: true},
-    });
-
-    if (!companyMemberships.length) {
-        return {};
-    }
-
-    const companyIds = companyMemberships.map((membership) => membership.companyId);
-    return {
-        companies: {
-            some: {
-                companyId: {in: companyIds},
-            },
-        },
-    };
-};
-
 const searchJobs = async (
     query: string,
     limit: number,
@@ -266,22 +246,14 @@ const searchUsers = async (
     query: string,
     limit: number,
     includeTotal: boolean,
-    userId: string,
+    _userId: string,
 ): Promise<SearchResult> => {
-    const accessWhere = await buildUserAccessWhere(userId);
     const where: Prisma.UserWhereInput = {
         isActive: true,
-        AND: [
-            accessWhere,
-            {
-                OR: [
-                    {firstname: {contains: query, mode: 'insensitive'}},
-                    {lastname: {contains: query, mode: 'insensitive'}},
-                    {email: {contains: query, mode: 'insensitive'}},
-                    {phone: {contains: query, mode: 'insensitive'}},
-                    {role: {name: {contains: query, mode: 'insensitive'}}},
-                ],
-            },
+        OR: [
+            {firstname: {contains: query, mode: 'insensitive'}},
+            {lastname: {contains: query, mode: 'insensitive'}},
+            {role: {name: {contains: query, mode: 'insensitive'}}},
         ],
     };
 
@@ -290,22 +262,21 @@ const searchUsers = async (
             where,
             orderBy: {updatedAt: 'desc'},
             take: limit,
-        select: {
-            id: true,
-            firstname: true,
-            lastname: true,
-            email: true,
-            avatarUrl: true,
-            createdAt: true,
-            role: {select: {name: true}},
-        },
+            select: {
+                id: true,
+                firstname: true,
+                lastname: true,
+                avatarUrl: true,
+                createdAt: true,
+                role: {select: {name: true}},
+            },
         }),
         includeTotal ? prisma.user.count({where}) : Promise.resolve(null),
     ]);
 
     const items: SearchItem[] = rows.map((user): SearchItem => {
         const fullName = [user.firstname, user.lastname].filter(Boolean).join(' ');
-        const title = fullName || user.email || 'Utilisateur';
+        const title = fullName || 'Utilisateur';
         return {
             type: 'user',
             id: user.id,

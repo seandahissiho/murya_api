@@ -130,6 +130,14 @@ const ensureUser = async (userId: string) => {
     return user;
 };
 
+const MAX_PURCHASE_TRANSACTION_RETRIES = 3;
+
+const isTransactionConflict = (err: unknown) =>
+    typeof err === "object"
+    && err !== null
+    && "code" in err
+    && (err as {code?: string}).code === "P2034";
+
 export const listRewards = async (
     userId: string,
     {
@@ -277,117 +285,137 @@ export const purchaseReward = async (
 
     const now = new Date();
     try {
-        const result = await prisma.$transaction(async (tx) => {
-            const existing = await tx.rewardPurchase.findUnique({
-                where: {userId_idempotencyKey: {userId, idempotencyKey}},
-                include: {reward: {select: {id: true, title: true}}},
-            });
+        let result:
+            | {purchase: any; wallet: {diamonds: number}; idempotent: boolean; external: boolean}
+            | undefined;
 
-            if (existing) {
-                const diamonds = await getDiamondsBalance(tx, userId);
-                return {
-                    purchase: formatPurchaseResponse(existing),
-                    wallet: {diamonds},
-                    idempotent: true,
-                    external: false,
-                };
-            }
+        for (let attempt = 1; attempt <= MAX_PURCHASE_TRANSACTION_RETRIES; attempt += 1) {
+            try {
+                result = await prisma.$transaction(async (tx) => {
+                    const existing = await tx.rewardPurchase.findUnique({
+                        where: {userId_idempotencyKey: {userId, idempotencyKey}},
+                        include: {reward: {select: {id: true, title: true}}},
+                    });
 
-            const reward = await tx.reward.findUnique({
-                where: {id: rewardId},
-                select: {
-                    id: true,
-                    title: true,
-                    costDiamonds: true,
-                    remainingStock: true,
-                    isActive: true,
-                    visibleFrom: true,
-                    visibleTo: true,
-                    fulfillmentMode: true,
-                    providerKey: true,
-                    externalProductId: true,
-                },
-            });
+                    if (existing) {
+                        const diamonds = await getDiamondsBalance(tx, userId);
+                        return {
+                            purchase: formatPurchaseResponse(existing),
+                            wallet: {diamonds},
+                            idempotent: true,
+                            external: false,
+                        };
+                    }
 
-            if (!reward) {
-                throw new ServiceError("Récompense introuvable.", 404, MURYA_ERROR.REWARD_NOT_FOUND);
-            }
-
-            if (!isRewardVisible(reward as Reward, now)) {
-                throw new ServiceError("Récompense inactive.", 400, MURYA_ERROR.REWARD_NOT_ACTIVE);
-            }
-
-            const user = await tx.user.findUnique({
-                where: {id: userId},
-                select: {id: true},
-            });
-            if (!user) {
-                throw new ServiceError("Utilisateur introuvable.", 404, MURYA_ERROR.USER_NOT_FOUND);
-            }
-
-            const totalCost = reward.costDiamonds * quantity;
-            const balance = await getDiamondsBalance(tx, userId);
-            if (balance < totalCost) {
-                throw new ServiceError("Diamants insuffisants.", 409, MURYA_ERROR.NOT_ENOUGH_DIAMONDS);
-            }
-
-            if (reward.remainingStock < quantity) {
-                throw new ServiceError("Stock insuffisant.", 409, MURYA_ERROR.OUT_OF_STOCK);
-            }
-
-            const stockUpdate = await tx.reward.updateMany({
-                where: {id: rewardId, remainingStock: {gte: quantity}},
-                data: {remainingStock: {decrement: quantity}},
-            });
-
-            if (stockUpdate.count === 0) {
-                throw new ServiceError("Stock insuffisant.", 409, MURYA_ERROR.OUT_OF_STOCK);
-            }
-
-            const isLocal = reward.fulfillmentMode === RewardFulfillmentMode.LOCAL;
-            const voucherCode = isLocal ? generateVoucherCode() : null;
-            const status = isLocal ? RewardPurchaseStatus.READY : RewardPurchaseStatus.FULFILLING;
-
-            const purchase = await tx.rewardPurchase.create({
-                data: {
-                    userId,
-                    rewardId,
-                    quantity,
-                    unitCostDiamonds: reward.costDiamonds,
-                    totalCostDiamonds: totalCost,
-                    status,
-                    idempotencyKey,
-                    voucherCode,
-                    readyAt: isLocal ? now : null,
-                },
-                include: {
-                    reward: {
+                    const reward = await tx.reward.findUnique({
+                        where: {id: rewardId},
                         select: {
                             id: true,
                             title: true,
+                            costDiamonds: true,
+                            remainingStock: true,
+                            isActive: true,
+                            visibleFrom: true,
+                            visibleTo: true,
                             fulfillmentMode: true,
                             providerKey: true,
                             externalProductId: true,
                         },
-                    },
-                },
-            });
+                    });
 
-            const updatedBalance = await applyDiamondsLedgerDelta(tx, {
-                userId,
-                delta: -totalCost,
-                reason: "REWARD_PURCHASE",
-                refType: "RewardPurchase",
-                refId: purchase.id,
-            });
+                    if (!reward) {
+                        throw new ServiceError("Récompense introuvable.", 404, MURYA_ERROR.REWARD_NOT_FOUND);
+                    }
 
-            return {
-                purchase,
-                wallet: {diamonds: updatedBalance},
-                idempotent: false,
-                external: purchase.reward?.fulfillmentMode === RewardFulfillmentMode.EXTERNAL,
-            };
-        });
+                    if (!isRewardVisible(reward as Reward, now)) {
+                        throw new ServiceError("Récompense inactive.", 400, MURYA_ERROR.REWARD_NOT_ACTIVE);
+                    }
+
+                    const user = await tx.user.findUnique({
+                        where: {id: userId},
+                        select: {id: true},
+                    });
+                    if (!user) {
+                        throw new ServiceError("Utilisateur introuvable.", 404, MURYA_ERROR.USER_NOT_FOUND);
+                    }
+
+                    const totalCost = reward.costDiamonds * quantity;
+                    const balance = await getDiamondsBalance(tx, userId);
+                    if (balance < totalCost) {
+                        throw new ServiceError("Diamants insuffisants.", 409, MURYA_ERROR.NOT_ENOUGH_DIAMONDS);
+                    }
+
+                    if (reward.remainingStock < quantity) {
+                        throw new ServiceError("Stock insuffisant.", 409, MURYA_ERROR.OUT_OF_STOCK);
+                    }
+
+                    const stockUpdate = await tx.reward.updateMany({
+                        where: {id: rewardId, remainingStock: {gte: quantity}},
+                        data: {remainingStock: {decrement: quantity}},
+                    });
+
+                    if (stockUpdate.count === 0) {
+                        throw new ServiceError("Stock insuffisant.", 409, MURYA_ERROR.OUT_OF_STOCK);
+                    }
+
+                    const isLocal = reward.fulfillmentMode === RewardFulfillmentMode.LOCAL;
+                    const voucherCode = isLocal ? generateVoucherCode() : null;
+                    const status = isLocal ? RewardPurchaseStatus.READY : RewardPurchaseStatus.FULFILLING;
+
+                    const purchase = await tx.rewardPurchase.create({
+                        data: {
+                            userId,
+                            rewardId,
+                            quantity,
+                            unitCostDiamonds: reward.costDiamonds,
+                            totalCostDiamonds: totalCost,
+                            status,
+                            idempotencyKey,
+                            voucherCode,
+                            readyAt: isLocal ? now : null,
+                        },
+                        include: {
+                            reward: {
+                                select: {
+                                    id: true,
+                                    title: true,
+                                    fulfillmentMode: true,
+                                    providerKey: true,
+                                    externalProductId: true,
+                                },
+                            },
+                        },
+                    });
+
+                    const updatedBalance = await applyDiamondsLedgerDelta(tx, {
+                        userId,
+                        delta: -totalCost,
+                        reason: "REWARD_PURCHASE",
+                        refType: "RewardPurchase",
+                        refId: purchase.id,
+                    });
+
+                    return {
+                        purchase,
+                        wallet: {diamonds: updatedBalance},
+                        idempotent: false,
+                        external: purchase.reward?.fulfillmentMode === RewardFulfillmentMode.EXTERNAL,
+                    };
+                }, {
+                    isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+                });
+                break;
+            } catch (err) {
+                if (isTransactionConflict(err) && attempt < MAX_PURCHASE_TRANSACTION_RETRIES) {
+                    continue;
+                }
+                throw err;
+            }
+        }
+
+        if (!result) {
+            throw new ServiceError("Conflit de transaction lors de l'achat.", 409, MURYA_ERROR.CONFLICT);
+        }
 
         if (result.external && result.purchase?.id) {
             queueExternalFulfillment(result.purchase);
@@ -439,6 +467,9 @@ export const purchaseReward = async (
                     idempotent: true,
                 };
             }
+        }
+        if (isTransactionConflict(err)) {
+            throw new ServiceError("Conflit de transaction lors de l'achat.", 409, MURYA_ERROR.CONFLICT);
         }
         throw err;
     }

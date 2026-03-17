@@ -29,6 +29,7 @@ import {applyDiamondsLedgerDelta} from "../utils/currencyLedger";
 const IRT_LEARNING_RATE = 0.1;
 const PREVIEW_COMPETENCY_CACHE_TTL_SECONDS = 30;
 const PREVIEW_COMPETENCY_CACHE_TIMEOUT_MS = 200;
+const COMPETENCY_PROFILE_HISTORY_RETURN_LIMIT = 20;
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
@@ -89,6 +90,23 @@ const buildServiceError = (message: string, statusCode: number, code?: string) =
     }
     return error;
 };
+
+export async function getOwnedUserJobOrThrow(
+    userId: string,
+    userJobId: string,
+    args?: {select?: Prisma.UserJobSelect; include?: Prisma.UserJobInclude},
+) : Promise<any> {
+    const userJob = await prisma.userJob.findFirst({
+        where: {id: userJobId, userId},
+        ...(args ?? {}),
+    } as any);
+
+    if (!userJob) {
+        throw buildServiceError('UserJob not found', 404);
+    }
+
+    return userJob;
+}
 
 const STREAK_BONUS_BY_COUNT = new Map<number, number>([
     [2, 20],
@@ -627,10 +645,10 @@ export async function setCurrentUserJobFamily(userId: string, jobFamilyId: strin
         include: {jobs: {select: {id: true}}},
     });
     if (!jobFamily) {
-        throw new Error('JobFamily not found');
+        throw buildServiceError('JobFamily not found', 404);
     }
     if (!jobFamily.jobs.length) {
-        throw new Error('JobFamily has no jobs');
+        throw buildServiceError('JobFamily has no jobs', 400);
     }
 
     let created = false;
@@ -702,21 +720,17 @@ export async function setCurrentUserJobFamily(userId: string, jobFamilyId: strin
     return await getCurrentUserJob(userId, lang);
 }
 
-export async function updateUserJobFamilySelection(userJobId: string, selectedJobIds: string[]) {
+export async function updateUserJobFamilySelection(userId: string, userJobId: string, selectedJobIds: string[]) {
     const uniqueSelectedIds = Array.from(new Set(selectedJobIds));
     if (!uniqueSelectedIds.length) {
-        throw new Error('Au moins un métier doit rester sélectionné.');
+        throw buildServiceError('Au moins un métier doit rester sélectionné.', 400);
     }
 
-    const userJob = await prisma.userJob.findUnique({
-        where: {id: userJobId},
+    const userJob = await getOwnedUserJobOrThrow(userId, userJobId, {
         select: {id: true, scope: true, jobFamilyId: true},
     });
-    if (!userJob) {
-        throw new Error('UserJob not found');
-    }
     if (userJob.scope !== UserJobScope.JOB_FAMILY || !userJob.jobFamilyId) {
-        throw new Error('UserJob is not a job family track');
+        throw buildServiceError('UserJob is not a job family track', 400);
     }
 
     const familyJobs = await prisma.job.findMany({
@@ -724,14 +738,14 @@ export async function updateUserJobFamilySelection(userJobId: string, selectedJo
         select: {id: true},
     });
     if (!familyJobs.length) {
-        throw new Error('JobFamily has no jobs');
+        throw buildServiceError('JobFamily has no jobs', 400);
     }
 
     const familyJobIds = familyJobs.map((job) => job.id);
     const familyJobIdSet = new Set(familyJobIds);
     for (const jobId of uniqueSelectedIds) {
         if (!familyJobIdSet.has(jobId)) {
-            throw new Error('Un ou plusieurs métiers ne font pas partie de la famille.');
+            throw buildServiceError('Un ou plusieurs métiers ne font pas partie de la famille.', 400);
         }
     }
 
@@ -2328,10 +2342,61 @@ export const saveQuizAnswersAndComplete = async (
             return (sorted[mid - 1] + sorted[mid]) / 2;
         };
 
-        const families = await tx.competenciesFamily.findMany({
-            include: {competencies: {select: {id: true}}},
-            orderBy: {slug: 'asc'},
-        });
+        const relevantJobIds =
+            resolvedUserJob.scope === UserJobScope.JOB
+                ? resolvedUserJob.jobId
+                    ? [resolvedUserJob.jobId]
+                    : []
+                : effectiveJobIds.length
+                    ? effectiveJobIds
+                    : resolvedUserJob.selectedJobs?.map((selection: any) => selection.jobId) ?? [];
+
+        const relevantJobs = relevantJobIds.length
+            ? await tx.job.findMany({
+                where: {id: {in: relevantJobIds}},
+                select: {
+                    id: true,
+                    competenciesFamilies: {
+                        select: {id: true},
+                    },
+                    competencies: {
+                        select: {
+                            id: true,
+                            families: {
+                                select: {id: true},
+                            },
+                        },
+                    },
+                },
+            })
+            : [];
+
+        const relevantFamilyIds = new Set<string>();
+        const competencyIdsByFamily = new Map<string, Set<string>>();
+        for (const job of relevantJobs) {
+            for (const family of job.competenciesFamilies) {
+                relevantFamilyIds.add(family.id);
+                if (!competencyIdsByFamily.has(family.id)) {
+                    competencyIdsByFamily.set(family.id, new Set<string>());
+                }
+            }
+            for (const competency of job.competencies) {
+                for (const family of competency.families) {
+                    relevantFamilyIds.add(family.id);
+                    const familyCompetencies = competencyIdsByFamily.get(family.id) ?? new Set<string>();
+                    familyCompetencies.add(competency.id);
+                    competencyIdsByFamily.set(family.id, familyCompetencies);
+                }
+            }
+        }
+
+        const families = relevantFamilyIds.size
+            ? await tx.competenciesFamily.findMany({
+                where: {id: {in: Array.from(relevantFamilyIds)}},
+                select: {id: true, name: true, slug: true},
+                orderBy: {slug: 'asc'},
+            })
+            : [];
         const familyIds = families.map((family: any) => family.id);
 
         let targetValuesByFamily = new Map<
@@ -2509,8 +2574,12 @@ export const saveQuizAnswersAndComplete = async (
             });
         }
 
-        const allCompetencyIds = families.flatMap((family: any) =>
-            family.competencies.map((comp: any) => comp.id)
+        const allCompetencyIds = Array.from(
+            new Set(
+                families.flatMap((family: any) =>
+                    Array.from(competencyIdsByFamily.get(family.id) ?? []),
+                ),
+            ),
         );
         const allUjcs = await tx.userJobCompetency.findMany({
             where: {
@@ -2536,7 +2605,7 @@ export const saveQuizAnswersAndComplete = async (
 
         const radarRows = [];
         for (const family of families) {
-            const competencyIdsForFamily = family.competencies.map((comp: any) => comp.id);
+            const competencyIdsForFamily = Array.from(competencyIdsByFamily.get(family.id) ?? []);
             const continuous0to10 = competencyIdsForFamily.reduce(
                 (sum: number, compId: string) => {
                     const mastery = masteryByAllCompetencyId.get(compId) ?? {mastery30d: 0, masteryNow: 0};
@@ -2862,15 +2931,9 @@ export type PreviewCompetencyProfile = {
 };
 
 export async function listLearningResourcesForUserJob(userJobId: string, userId: string, lang: string = 'en') {
-    // Vérifier que l'utilisateur est bien propriétaire du userJob
-    const userJob = await prisma.userJob.findFirst({
-        where: {id: userJobId, userId},
+    const userJob = await getOwnedUserJobOrThrow(userId, userJobId, {
         select: {id: true, jobId: true, jobFamilyId: true},
     });
-
-    if (!userJob) {
-        throw new Error('Job utilisateur introuvable pour cet utilisateur.');
-    }
 
     // Récupérer les ressources personnalisées du userJob ET les ressources système par défaut du métier
     const resources = await prisma.learningResource.findMany({
@@ -3266,6 +3329,8 @@ export async function getPreviewCompetencyProfile(
         lang = 'en',
     }: {from?: string; to?: string; timezone?: string; lang?: string},
 ): Promise<PreviewCompetencyProfile | null> {
+    // This preview is intentionally cross-user for any authenticated caller.
+    // Keep the full response shape here; ownership checks apply to private userJob flows only.
     const debugPreview = process.env.DEBUG_PREVIEW === '1';
     const debugStart = Date.now();
     const markStart = (label: string) => {
@@ -3491,25 +3556,14 @@ export async function getPreviewCompetencyProfile(
         })
         : Promise.resolve(new Map<string, string>());
 
-    const jobKiviatTranslationsPromise = lang && jobKiviatsRaw.length
-        ? getTranslationsMap({
-            entity: 'JobKiviat',
-            entityIds: jobKiviatsRaw.map((k) => k.id),
-            fields: ['level'],
-            lang,
-        })
-        : Promise.resolve(new Map<string, string>());
-
     const [
         familyTranslations,
         jobTranslations,
         jobFamilyTranslations,
-        jobKiviatTranslations,
     ] = await Promise.all([
         familyTranslationsPromise,
         jobTranslationsPromise,
         jobFamilyTranslationsPromise,
-        jobKiviatTranslationsPromise,
     ]);
     markEnd('translations', translationsStart);
 
@@ -3553,7 +3607,7 @@ export async function getPreviewCompetencyProfile(
                 jobId: k.jobId ?? null,
                 userJobId: null,
                 competenciesFamilyId: k.competenciesFamilyId,
-                level: jobKiviatTranslations.get(`${k.id}::level`) ?? k.level,
+                level: k.level,
                 rawScore0to10: k.rawScore0to10,
                 radarScore0to5: k.radarScore0to5,
                 continuous0to10: k.continuous0to10,
@@ -3631,15 +3685,6 @@ export async function getPreviewCompetencyProfile(
                     lang,
                 })
                 : new Map<string, string>();
-            const fallbackJobKiviatTranslations = lang && fallbackKiviats.length
-                ? await getTranslationsMap({
-                    entity: 'JobKiviat',
-                    entityIds: fallbackKiviats.map((k) => k.id),
-                    fields: ['level'],
-                    lang,
-                })
-                : new Map<string, string>();
-
             const localizeFallbackFamily = (family: {id: string; name: string; slug: string}) => ({
                 id: family.id,
                 name: fallbackFamilyTranslations.get(`${family.id}::name`) ?? family.name,
@@ -3658,7 +3703,7 @@ export async function getPreviewCompetencyProfile(
                 jobId: k.jobId ?? null,
                 userJobId: null,
                 competenciesFamilyId: k.competenciesFamilyId,
-                level: fallbackJobKiviatTranslations.get(`${k.id}::level`) ?? k.level,
+                level: k.level,
                 rawScore0to10: k.rawScore0to10,
                 radarScore0to5: k.radarScore0to5,
                 continuous0to10: k.continuous0to10,
@@ -3932,9 +3977,20 @@ export const getUserJobCompetencyProfile = async (
     userJobId: string,
     lang: string = 'en'
 ): Promise<UserJobCompetencyProfile> => { // si tu veux typer strictement
-// ) => {
-    // 1. Récupérer le UserJob + user + job (et vérifier qu’il existe)
-    const userJob = await prisma.userJob.findUnique({
+    const debugCompetencyProfile = process.env.DEBUG_COMPETENCIES_PROFILE === '1';
+    const debugStart = Date.now();
+    const markStart = (label: string) => {
+        if (!debugCompetencyProfile) return 0;
+        return Date.now();
+    };
+    const markEnd = (label: string, startAt: number) => {
+        if (!debugCompetencyProfile || !startAt) return;
+        const delta = Date.now() - startAt;
+        console.log(`[competenciesProfile] ${label} ${delta}ms`);
+    };
+
+    const userJobStart = markStart('user_job_query');
+    const userJob = await prisma.userJob.findFirst({
         where: {
             id: userJobId,
             userId,
@@ -3959,25 +4015,31 @@ export const getUserJobCompetencyProfile = async (
                     },
                 },
             },
-            jobFamily: true,
-            selectedJobs: {select: {jobId: true}},
-            kiviats: {
+            jobFamily: {
                 select: {
-                    histories: {}
-                }
+                    id: true,
+                    name: true,
+                    slug: true,
+                },
+            },
+            selectedJobs: {
+                where: {isSelected: true},
+                select: {jobId: true},
             },
         },
     });
+    markEnd('user_job_query', userJobStart);
 
     if (!userJob) {
-        throw new Error("Aucun lien UserJob trouvé pour cet utilisateur et ce métier.");
+        throw buildServiceError("Aucun lien UserJob trouvé pour cet utilisateur et ce métier.", 404);
     }
     if (userJob.scope === UserJobScope.JOB_FAMILY) {
         const selectedJobIds = userJob.selectedJobs.map((sj) => sj.jobId);
         if (!selectedJobIds.length) {
-            throw new Error('Aucun métier sélectionné pour ce UserJob.');
+            throw buildServiceError('Aucun métier sélectionné pour ce UserJob.', 400);
         }
 
+        const competenciesQueryStart = markStart('competencies_query');
         const userJobCompetencies = await prisma.userJobCompetency.findMany({
             where: {
                 userJobId: userJob.id,
@@ -3993,52 +4055,138 @@ export const getUserJobCompetencyProfile = async (
                         families: {select: {id: true, name: true, slug: true}},
                     },
                 },
-                histories: {
-                    include: {
-                        userQuiz: {
-                            select: {
-                                jobsSnapshot: true,
-                                completedAt: true,
-                            },
-                        },
-                    },
-                    orderBy: {createdAt: "asc"},
-                },
             },
         });
+        markEnd('competencies_query', competenciesQueryStart);
 
-        const isHistoryActive = (jobsSnapshot: any) => {
-            if (!Array.isArray(jobsSnapshot) || jobsSnapshot.length === 0) {
-                return true;
-            }
-            return jobsSnapshot.some((jobId) => selectedJobIds.includes(String(jobId)));
+        type FamilyCompetencyHistoryRow = {
+            competencyId: string;
+            createdAt: Date;
+            score: number;
+            maxScore: number;
+            percentage: number;
+            totalScore: number;
+            totalMaxScore: number;
+            attemptsCount: number;
+            bestScore: number;
+            lastQuizAt: Date | null;
+            historyRank: number;
         };
 
+        const familyHistoriesStart = markStart('family_histories_query');
+        const familyHistoryRows = await prisma.$queryRaw<FamilyCompetencyHistoryRow[]>(
+            Prisma.sql`
+                WITH filtered_histories AS (
+                    SELECT
+                        ujc."competencyId" AS "competencyId",
+                        h."createdAt" AS "createdAt",
+                        h."score" AS "score",
+                        h."maxScore" AS "maxScore",
+                        h."percentage" AS "percentage",
+                        uq."completedAt" AS "completedAt"
+                    FROM "UserJobCompetencyHistory" h
+                    INNER JOIN "UserJobCompetency" ujc ON ujc."id" = h."userJobCompetencyId"
+                    INNER JOIN "UserQuiz" uq ON uq."id" = h."userQuizId"
+                    WHERE ujc."userJobId" = ${Prisma.sql`${userJob.id}::uuid`}
+                      AND CASE
+                            WHEN uq."jobsSnapshot" IS NULL THEN TRUE
+                            WHEN jsonb_typeof(uq."jobsSnapshot") <> 'array' THEN TRUE
+                            WHEN jsonb_array_length(uq."jobsSnapshot") = 0 THEN TRUE
+                            ELSE EXISTS (
+                                SELECT 1
+                                FROM jsonb_array_elements_text(uq."jobsSnapshot") AS selected("jobId")
+                                WHERE selected."jobId"::uuid IN (${Prisma.join(
+                                    selectedJobIds.map((jobId) => Prisma.sql`${jobId}::uuid`)
+                                )})
+                            )
+                        END
+                ),
+                ranked_histories AS (
+                    SELECT
+                        "competencyId",
+                        "createdAt",
+                        "score",
+                        "maxScore",
+                        "percentage",
+                        SUM("score") OVER (PARTITION BY "competencyId") AS "totalScore",
+                        SUM("maxScore") OVER (PARTITION BY "competencyId") AS "totalMaxScore",
+                        COUNT(*) OVER (PARTITION BY "competencyId")::int AS "attemptsCount",
+                        MAX("score") OVER (PARTITION BY "competencyId") AS "bestScore",
+                        MAX(COALESCE("completedAt", "createdAt")) OVER (PARTITION BY "competencyId") AS "lastQuizAt",
+                        ROW_NUMBER() OVER (PARTITION BY "competencyId" ORDER BY "createdAt" DESC) AS "historyRank"
+                    FROM filtered_histories
+                )
+                SELECT
+                    "competencyId",
+                    "createdAt",
+                    "score",
+                    "maxScore",
+                    "percentage",
+                    "totalScore",
+                    "totalMaxScore",
+                    "attemptsCount",
+                    "bestScore",
+                    "lastQuizAt",
+                    "historyRank"
+                FROM ranked_histories
+                WHERE "historyRank" <= ${COMPETENCY_PROFILE_HISTORY_RETURN_LIMIT}
+                ORDER BY "competencyId" ASC, "createdAt" ASC
+            `,
+        );
+        markEnd('family_histories_query', familyHistoriesStart);
+
+        const historiesByCompetencyId = new Map<
+            string,
+            {
+                totalScore: number;
+                maxScore: number;
+                attemptsCount: number;
+                bestScore: number;
+                lastQuizAt: Date | null;
+                history: Array<{
+                    date: Date;
+                    score: number;
+                    maxScore: number;
+                    percentage: number;
+                }>;
+            }
+        >();
+
+        for (const row of familyHistoryRows) {
+            const existing = historiesByCompetencyId.get(row.competencyId);
+            if (existing) {
+                existing.history.push({
+                    date: row.createdAt,
+                    score: row.score,
+                    maxScore: row.maxScore,
+                    percentage: row.percentage,
+                });
+                continue;
+            }
+            historiesByCompetencyId.set(row.competencyId, {
+                totalScore: row.totalScore,
+                maxScore: row.totalMaxScore,
+                attemptsCount: Number(row.attemptsCount ?? 0),
+                bestScore: row.bestScore,
+                lastQuizAt: row.lastQuizAt,
+                history: [{
+                    date: row.createdAt,
+                    score: row.score,
+                    maxScore: row.maxScore,
+                    percentage: row.percentage,
+                }],
+            });
+        }
+
         const competencies = userJobCompetencies.map((ujc) => {
-            const filteredHistories = ujc.histories.filter((h) =>
-                isHistoryActive(h.userQuiz?.jobsSnapshot)
-            );
-            const totalScore = filteredHistories.reduce((sum, h) => sum + (h.score ?? 0), 0);
-            const maxScore = filteredHistories.reduce((sum, h) => sum + (h.maxScore ?? 0), 0);
-            const attemptsCount = filteredHistories.length;
+            const aggregate = historiesByCompetencyId.get(ujc.competencyId);
+            const totalScore = aggregate?.totalScore ?? 0;
+            const maxScore = aggregate?.maxScore ?? 0;
+            const attemptsCount = aggregate?.attemptsCount ?? 0;
             const percentage = maxScore > 0 ? (totalScore / maxScore) * 100 : 0;
-            const bestScore = filteredHistories.reduce((best, h) => Math.max(best, h.score ?? 0), 0);
-            const lastQuizAt = filteredHistories.reduce<Date | null>((acc, h) => {
-                const date = h.userQuiz?.completedAt ?? h.createdAt;
-                if (!acc || date > acc) return date;
-                return acc;
-            }, null);
-
-            const history = filteredHistories
-                .map((h) => ({
-                    date: h.createdAt,
-                    score: h.score,
-                    maxScore: h.maxScore,
-                    percentage: h.percentage,
-                }))
-                .sort((a, b) => a.date.getTime() - b.date.getTime());
-
-            const trimmedHistory = history.length > 20 ? history.slice(history.length - 20) : history;
+            const bestScore = aggregate?.bestScore ?? 0;
+            const lastQuizAt = aggregate?.lastQuizAt ?? null;
+            const history = aggregate?.history ?? [];
 
             return {
                 competencyId: ujc.competencyId,
@@ -4053,10 +4201,11 @@ export const getUserJobCompetencyProfile = async (
                 attemptsCount,
                 bestScore,
                 lastQuizAt,
-                history: trimmedHistory,
+                history,
             };
         });
 
+        const translationsStart = markStart('translations');
         const localizedCompetencies = await Promise.all(
             competencies.map(async (c) => {
                 const loc = await resolveFields({
@@ -4134,6 +4283,7 @@ export const getUserJobCompetencyProfile = async (
                 base: jobFamily,
             })
             : null;
+        markEnd('translations', translationsStart);
 
         const profile: UserJobCompetencyProfile = {
             userJobId: userJob.id,
@@ -4158,17 +4308,23 @@ export const getUserJobCompetencyProfile = async (
                 lastQuizAt,
             },
             competencies: localizedCompetencies,
-            kiviats: (await getLastKiviatSnapshotsForUserJob(userJob.id, selectedJobIds)),
+            kiviats: {},
         };
+
+        const kiviatsStart = markStart('kiviat_snapshots');
+        profile.kiviats = await getLastKiviatSnapshotsForUserJob(userJob.id, selectedJobIds);
+        markEnd('kiviat_snapshots', kiviatsStart);
+        if (debugCompetencyProfile) {
+            console.log(`[competenciesProfile] total ${Date.now() - debugStart}ms`);
+        }
 
         return profile;
     }
     if (!userJob.job) {
-        throw new Error('Job manquant pour ce UserJob');
+        throw buildServiceError('Job manquant pour ce UserJob', 404);
     }
 
-    // 2. Récupérer toutes les UserJobCompetency pour ce UserJob
-    //    + la compétence + un historique (par ex les 10 derniers points)
+    const competenciesQueryStart = markStart('competencies_query');
     const userJobCompetencies = await prisma.userJobCompetency.findMany({
         where: {
             userJobId: userJob.id,
@@ -4187,23 +4343,25 @@ export const getUserJobCompetencyProfile = async (
                 },
             },
             histories: {
-                orderBy: {createdAt: "asc"}, // pour tracer la progression dans le temps
-                take: 20,                      // limite raisonnable, à ajuster
+                orderBy: {createdAt: "desc"},
+                take: COMPETENCY_PROFILE_HISTORY_RETURN_LIMIT,
             },
         },
         orderBy: {
-            percentage: "desc", // tri par niveau de maîtrise
+            percentage: "desc",
         },
     });
+    markEnd('competencies_query', competenciesQueryStart);
 
-    // 3. Construire les données détaillées par compétence
     const competencies = userJobCompetencies.map((ujc) => {
-        const history = ujc.histories.map((h) => ({
-            date: h.createdAt,
-            score: h.score,
-            maxScore: h.maxScore,
-            percentage: h.percentage,
-        }));
+        const history = [...ujc.histories]
+            .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+            .map((h) => ({
+                date: h.createdAt,
+                score: h.score,
+                maxScore: h.maxScore,
+                percentage: h.percentage,
+            }));
 
         return {
             competencyId: ujc.competencyId,
@@ -4222,6 +4380,7 @@ export const getUserJobCompetencyProfile = async (
         };
     });
 
+    const translationsStart = markStart('translations');
     const localizedCompetencies = await Promise.all(
         competencies.map(async (c) => {
             const loc = await resolveFields({
@@ -4255,8 +4414,8 @@ export const getUserJobCompetencyProfile = async (
             return {id: f.id, name: loc.name};
         })
     );
+    markEnd('translations', translationsStart);
 
-    // 4. Construire un petit résumé global pour le dashboard
     const totalCompetencies = competencies.length;
 
     const avgPercentage =
@@ -4265,9 +4424,6 @@ export const getUserJobCompetencyProfile = async (
             totalCompetencies
             : 0;
 
-    // Exemple de règles :
-    // - strong >= 70%
-    // - weak < 40%
     const strongCount = competencies.filter((c) => c.percentage >= 70).length;
     const weakCount = competencies.filter((c) => c.percentage < 40).length;
 
@@ -4278,7 +4434,10 @@ export const getUserJobCompetencyProfile = async (
             return acc;
         }, null) ?? null;
 
-    // 5. Assembler l’objet final
+    const kiviatsStart = markStart('kiviat_snapshots');
+    const kiviats = await getLastKiviatSnapshotsForUserJob(userJob.id, [userJob.job.id]);
+    markEnd('kiviat_snapshots', kiviatsStart);
+
     const profile: UserJobCompetencyProfile = {
         userJobId: userJob.id,
         job: {
@@ -4298,12 +4457,16 @@ export const getUserJobCompetencyProfile = async (
             totalCompetencies,
             avgPercentage,
             strongCount,
-            weakCount,
-            lastQuizAt,
-        },
+                weakCount,
+                lastQuizAt,
+            },
         competencies: localizedCompetencies,
-        kiviats: (await getLastKiviatSnapshotsForUserJob(userJob.id, [userJob.job.id])),
+        kiviats,
     };
+
+    if (debugCompetencyProfile) {
+        console.log(`[competenciesProfile] total ${Date.now() - debugStart}ms`);
+    }
 
     return profile;
 };
@@ -4314,8 +4477,7 @@ export const getCompetencyFamilyDetailsForUserJob = async (
     cfId: string,
     lang: string = 'en',
 ) => {
-    const userJob = await prisma.userJob.findUnique({
-        where: {id: userJobId, userId},
+    const userJob = await getOwnedUserJobOrThrow(userId, userJobId, {
         select: {
             id: true,
             scope: true,
@@ -4326,15 +4488,12 @@ export const getCompetencyFamilyDetailsForUserJob = async (
             selectedJobs: {where: {isSelected: true}, select: {jobId: true}},
         },
     });
-    if (!userJob) {
-        throw new Error('UserJob not found');
-    }
 
     const family = await prisma.competenciesFamily.findUnique({
         where: {id: cfId},
     });
     if (!family) {
-        throw new Error('Competency Family not found');
+        throw buildServiceError('Competency Family not found', 404);
     }
 
     const jobIds =
@@ -4342,9 +4501,9 @@ export const getCompetencyFamilyDetailsForUserJob = async (
             ? userJob.jobId
                 ? [userJob.jobId]
                 : []
-            : userJob.selectedJobs.map((selection) => selection.jobId);
+            : userJob.selectedJobs.map((selection: {jobId: string}) => selection.jobId);
     if (!jobIds.length) {
-        throw new Error('Aucun métier sélectionné pour ce UserJob.');
+        throw buildServiceError('Aucun métier sélectionné pour ce UserJob.', 400);
     }
 
     const competencies = await prisma.competency.findMany({
