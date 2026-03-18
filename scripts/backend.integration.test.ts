@@ -7,6 +7,7 @@ import {permissions_action, permissions_entity, RewardFulfillmentMode, RewardPur
 import {MURYA_ERROR} from "../src/constants/errorCodes";
 import {startHttpHarness, type HttpHarness} from "./test_helpers/httpHarness";
 
+process.env.NODE_ENV ??= "test";
 process.env.RUN_HTTP = "false";
 process.env.RUN_WORKERS = "false";
 

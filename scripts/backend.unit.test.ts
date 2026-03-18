@@ -12,6 +12,8 @@ import {
 } from "@prisma/client";
 import {MURYA_ERROR} from "../src/constants/errorCodes";
 
+process.env.NODE_ENV ??= "test";
+
 const serviceErrorUtils = require("../src/utils/serviceError") as typeof import("../src/utils/serviceError");
 const commonUtils = require("../src/utils/common") as typeof import("../src/utils/common");
 const modulesControllers = require("../src/controllers/modules.controllers") as typeof import("../src/controllers/modules.controllers");

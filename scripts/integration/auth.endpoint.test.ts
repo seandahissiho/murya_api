@@ -8,6 +8,7 @@ import {
 } from "../test_helpers/realIntegrationContext";
 import {ScenarioTimingTracker} from "../test_helpers/scenarioTimings";
 
+process.env.NODE_ENV ??= "test";
 process.env.RUN_HTTP = "false";
 process.env.RUN_WORKERS = "false";
 

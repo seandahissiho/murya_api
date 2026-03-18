@@ -1,5 +1,5 @@
+import "./config/env";
 import express from 'express';
-import dotenv from 'dotenv';
 import bodyParser from "body-parser";
 import morgan from "morgan";
 import cors from "cors";
@@ -11,8 +11,6 @@ import {startQuizGenerationWorker} from "./services/quiz_generation.worker";
 import {startArticleGenerationWorker} from "./services/article_generation.worker";
 import {startAuditLogWorker} from "./services/audit_log.worker";
 import {auditLogMiddleware} from "./middlewares/auditLog";
-
-dotenv.config();
 
 const app = express();
 const port = Number.parseInt(process.env.PORT ?? "8080", 10);

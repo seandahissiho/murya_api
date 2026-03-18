@@ -6,6 +6,7 @@ import {MURYA_ERROR} from "../src/constants/errorCodes";
 import {startHttpHarness, type HttpHarness, type JsonRequestResult} from "./test_helpers/httpHarness";
 import {type CatalogFixture, WorkflowFixtureManager} from "./test_helpers/workflowFixtures";
 
+process.env.NODE_ENV ??= "test";
 process.env.RUN_HTTP = "false";
 process.env.RUN_WORKERS = "false";
 

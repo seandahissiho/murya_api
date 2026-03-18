@@ -1,5 +1,6 @@
 // noinspection TypeScriptUnresolvedReference
 
+import "./env";
 import {
     LandingModuleAction,
     LandingModuleActor,
