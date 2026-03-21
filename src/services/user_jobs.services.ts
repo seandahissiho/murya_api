@@ -19,12 +19,13 @@ import {prisma} from "../config/db";
 import {getTranslationsMap, resolveFields} from "../i18n/translate";
 import {MURYA_ERROR} from "../constants/errorCodes";
 import {buildGenerateQuizInput} from "./quiz_gen/build-generate-quiz-input";
-import {enqueueArticleGenerationJob, enqueueQuizGenerationJob, getRedisClient} from "../config/redis";
+import {enqueueMciJob, getRedisClient} from "../config/redis";
 import {computeWaveformFromMediaUrl} from "../utils/waveform";
 import {assignPositioningQuestsForUserJob, getActiveUserJobQuestGroup, trackEvent} from "./quests.services";
 import {realtimeBus} from "../realtime/realtimeBus";
 import {selectRankingNeighbors} from "../utils/ranking";
 import {applyDiamondsLedgerDelta} from "../utils/currencyLedger";
+import {isSameDayInTimezone, normalizeTimezone} from "../utils/timezone";
 
 const IRT_LEARNING_RATE = 0.1;
 const PREVIEW_COMPETENCY_CACHE_TTL_SECONDS = 30;
@@ -40,18 +41,6 @@ const getEffectivePoints = (item: any, question: any) =>
 
 const getEffectiveTimeLimit = (item: any, question: any) =>
     item.timeLimitOverrideS ?? question.defaultTimeLimitS ?? 0;
-
-const normalizeTimezone = (timezone?: string): string => {
-    if (!timezone || typeof timezone !== 'string') {
-        return 'UTC';
-    }
-    const trimmed = timezone.trim();
-    if (!trimmed) {
-        return 'UTC';
-    }
-    const probe = DateTime.now().setZone(trimmed);
-    return probe.isValid ? trimmed : 'UTC';
-};
 
 const mapQuizItemsToQuestions = (quiz: any) => {
     const items = Array.isArray(quiz?.items) ? [...quiz.items] : [];
@@ -386,10 +375,17 @@ async function buildFamilyKiviatsForJobs(
     return entries;
 }
 
-const isSameDay = (a: Date, b: Date) => {
-    return a.getUTCFullYear() === b.getUTCFullYear()
-        && a.getUTCMonth() === b.getUTCMonth()
-        && a.getUTCDate() === b.getUTCDate();
+const resolveUserTimezone = async (userId: string, timezone?: string): Promise<string> => {
+    if (timezone !== undefined) {
+        return normalizeTimezone(timezone);
+    }
+
+    const user = await prisma.user.findUnique({
+        where: {id: userId},
+        select: {timezone: true},
+    });
+
+    return normalizeTimezone(user?.timezone);
 };
 
 // getCurrentUserJob
@@ -1050,8 +1046,14 @@ async function createUserQuizzesForJobFamily(userJobId: string, jobFamilyId: str
 }
 
 // retrieveDailyQuizForJob
-export const retrieveDailyQuizForJob = async (jobId: string, userId: string, lang: string = 'en'): Promise<Quiz | undefined | null> => {
+export const retrieveDailyQuizForJob = async (
+    jobId: string,
+    userId: string,
+    lang: string = 'en',
+    timezone?: string,
+): Promise<Quiz | undefined | null> => {
     const resolved = await resolveJobOrFamilyId(jobId);
+    const zone = await resolveUserTimezone(userId, timezone);
 
     if (resolved.scope === UserJobScope.JOB_FAMILY) {
         let userJob: any = await prisma.userJob.findUnique({
@@ -1160,9 +1162,9 @@ export const retrieveDailyQuizForJob = async (jobId: string, userId: string, lan
             select: {completedAt: true},
         });
 
-        if (lastCompletedDaily?.completedAt && isSameDay(lastCompletedDaily.completedAt, new Date())) {
-            return null;
-        }
+          if (lastCompletedDaily?.completedAt && isSameDayInTimezone(lastCompletedDaily.completedAt, new Date(), zone)) {
+              return null;
+          }
 
         const dailyQuiz = userJob.quizzes.find(
             (uq: UserQuiz) => uq.type === QuizType.DAILY && uq.status === UserQuizStatus.ASSIGNED
@@ -1249,9 +1251,9 @@ export const retrieveDailyQuizForJob = async (jobId: string, userId: string, lan
         select: {completedAt: true},
     });
 
-    if (lastCompletedDaily?.completedAt && isSameDay(lastCompletedDaily.completedAt, new Date())) {
-        return null;
-    }
+      if (lastCompletedDaily?.completedAt && isSameDayInTimezone(lastCompletedDaily.completedAt, new Date(), zone)) {
+          return null;
+      }
 
     // If positioning quiz is completed, return the generated daily quiz for the job
     const dailyQuiz = userJob.quizzes.find(
@@ -1701,12 +1703,18 @@ export async function generateAndPersistDailyQuiz(userId: string, userJobId: str
 export async function generateAdaptiveQuizForUserJob(userId: string, userJobId: string, jobId?: string) {
     if (getRedisClient()) {
         try {
-            const enqueued = await enqueueQuizGenerationJob({userId, jobId, userJobId});
+            const enqueued = await enqueueMciJob({
+                mode: "legacy",
+                type: "quiz",
+                userId,
+                jobId,
+                userJobId,
+            });
             if (enqueued) {
                 return null;
             }
         } catch (err) {
-            console.error('Failed to enqueue quiz generation job, fallback to inline generation', err);
+            console.error('Failed to enqueue MCI quiz generation job, fallback to inline generation', err);
         }
     }
 
@@ -2797,7 +2805,12 @@ export const saveQuizAnswersAndComplete = async (
     let articleEnqueueStatus: 'enqueued' | 'not_enqueued' | 'error' = 'not_enqueued';
     if (!wasAlreadyCompleted) {
         try {
-            const enqueued = await enqueueArticleGenerationJob({userJobId: userJob.id, userId});
+            const enqueued = await enqueueMciJob({
+                mode: "legacy",
+                type: "article",
+                userJobId: userJob.id,
+                userId,
+            });
             articleEnqueueStatus = enqueued ? 'enqueued' : 'not_enqueued';
             if (!enqueued) {
                 console.warn('Article generation not enqueued (worker-only mode).');

@@ -15,8 +15,7 @@ import {DateTime} from 'luxon';
 import {prisma} from '../config/db';
 import {getTranslationsMap} from '../i18n/translate';
 import {applyDiamondsLedgerDelta} from '../utils/currencyLedger';
-
-const DEFAULT_TIMEZONE = 'UTC';
+import {DEFAULT_TIMEZONE, normalizeTimezone} from '../utils/timezone';
 const WEEKLY_MAIN_CODE = 'WEEKLY_MAIN_5_DAILY_QUIZZES';
 const POSITIONING_QUEST_CODE = 'POSITIONING_COMPLETE_QUIZZES';
 
@@ -37,18 +36,6 @@ export type QuestEventPayload = {
     completedAt?: string | Date;
     resourceId?: string;
     referredUserId?: string;
-};
-
-const normalizeTimezone = (timezone?: string): string => {
-    if (!timezone || typeof timezone !== 'string') {
-        return DEFAULT_TIMEZONE;
-    }
-    const trimmed = timezone.trim();
-    if (!trimmed) {
-        return DEFAULT_TIMEZONE;
-    }
-    const probe = DateTime.now().setZone(trimmed);
-    return probe.isValid ? trimmed : DEFAULT_TIMEZONE;
 };
 
 const resolveEventDate = (payload?: QuestEventPayload): Date => {

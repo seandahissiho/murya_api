@@ -1,35 +1,10 @@
 import {prisma} from "../config/db";
 import {CompetencyType, Level, UserQuizStatus} from "@prisma/client";
-import OpenAI from "openai";
-import {GoogleGenAI} from "@google/genai";
+import {publishRedisRealtimeEvent} from "../config/redis";
+import {litellmClient} from "../mci/llm/litellm-adapter";
+import {articleOutputSchema, type ArticleOutput} from "../mci/schemas/article.schema";
 import {realtimeBus} from "../realtime/realtimeBus";
 import {getOwnedUserJobOrThrow} from "./user_jobs.services";
-
-const getOpenAIClient = () => {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
-        throw new Error("OPENAI_API_KEY is required for article generation");
-    }
-    return new OpenAI({apiKey});
-};
-
-const getGeminiClient = () => {
-    const apiKey = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
-    if (!apiKey) {
-        throw new Error("GEMINI_API_KEY (or GOOGLE_API_KEY) is required for article generation");
-    }
-    return new GoogleGenAI({apiKey});
-};
-
-type AiProvider = "openai" | "gemini";
-
-const getAiProvider = (): AiProvider => {
-    const rawProvider = (process.env.AI_PROVIDER ?? "openai").trim().toLowerCase();
-    if (rawProvider === "openai" || rawProvider === "gemini") {
-        return rawProvider;
-    }
-    throw new Error(`AI_PROVIDER must be "openai" or "gemini" (got "${rawProvider}")`);
-};
 
 export interface QuizContext {
     jobTitle: string;
@@ -240,7 +215,12 @@ const getLastQuizForUserJob = async (userJobId: string) => {
     return lastUserQuiz;
 };
 
-export const generateMarkdownArticleForLastQuiz = async (userJobId: string, userId: string, lang?: string): Promise<any> => {
+export const generateMarkdownArticleForLastQuiz = async (
+    userJobId: string,
+    userId: string,
+    lang?: string,
+    options: {notify?: boolean; requestId?: string | null} = {},
+): Promise<any> => {
     const userJob = await getOwnedUserJobOrThrow(userId, userJobId, {
         select: {id: true, jobFamily: true},
     });
@@ -308,136 +288,76 @@ export const generateMarkdownArticleForLastQuiz = async (userJobId: string, user
         return null;
     }
 
-    await saveLearningResourceFromArticle(
+    const createdResource = await saveLearningResourceFromArticle(
         userJob.id,
         userId,
         article,
         quizContext,
         resolvedLang,
+        options,
     );
 
 
-    return await prisma.learningResource.findFirst({
+    return await prisma.learningResource.findUnique({
         where: {
-            userJobId: userJob.id,
-            type: "ARTICLE",
-            source: "AI_GENERATED",
-        },
-        orderBy: {
-            createdAt: "desc",
+            id: createdResource.id,
         },
         include: {
             createdBy: true,
         }
     });
-}
+};
 
-type GeneratedArticle = { title: string; description: string; markdown: string };
+type GeneratedArticle = ArticleOutput;
 
 async function callAIForArticle(systemPrompt: string, userPrompt: string): Promise<GeneratedArticle | null> {
-    const provider = getAiProvider();
-    if (provider === "gemini") {
-        return callGeminiForArticle(systemPrompt, userPrompt);
-    }
-    return callOpenAIForArticle(systemPrompt, userPrompt);
-}
-
-async function callOpenAIForArticle(systemPrompt: string, userPrompt: string): Promise<GeneratedArticle | null> {
     const baseInstructions = `
 Consignes de sortie :
 - Génère un titre (45 caractères max) et une description courte (1-2 phrases) cohérents avec l'article.
-- Réponds UNIQUEMENT avec un objet JSON valide de la forme {"title": "...", "description": "...", "markdown": "..."}.
+- Estime la durée de lecture en secondes dans "estimatedDurationSeconds".
+- Réponds UNIQUEMENT avec un objet JSON valide de la forme {"title": "...", "description": "...", "markdown": "...", "estimatedDurationSeconds": 0}.
 - Ne renvoie rien d'autre que cet objet JSON. Le champ "markdown" doit contenir l'article complet.`;
 
     const finalUserPrompt = `${userPrompt}
 ${baseInstructions}`;
 
-    const openai = getOpenAIClient();
-    const response = await openai.responses.create({
-        model: process.env.OPENAI_MODEL ?? "gpt-5.2",
-        input: [
+    try {
+        return await litellmClient.chatStructured([
             {role: "system", content: systemPrompt},
             {role: "user", content: finalUserPrompt},
-        ],
-        temperature: 0.4,
-        text: {format: {type: "json_object"}},
-        max_output_tokens: MAX_ARTICLE_OUTPUT_TOKENS,
-    });
-
-    const raw = response.output_text?.trim() ?? "";
-    if (!raw) {
-        return null;
-    }
-
-    const cleaned = raw.trim()
-        .replace(/^```(?:json)?/i, "")
-        .replace(/```$/, "")
-        .trim();
-
-    let parsed: Partial<GeneratedArticle> | null = null;
-    try {
-        parsed = JSON.parse(cleaned) as Partial<GeneratedArticle>;
+        ], articleOutputSchema, {
+            model: process.env.LITELLM_CHAT_MODEL ?? process.env.OPENAI_MODEL,
+            temperature: 0.4,
+            maxTokens: MAX_ARTICLE_OUTPUT_TOKENS,
+        });
     } catch (err) {
+        console.error("Article generation failed", err);
         return null;
     }
-    if (!parsed.markdown || !parsed.title || !parsed.description) {
-        return null;
-    }
-
-    return {
-        title: parsed.title,
-        description: parsed.description,
-        markdown: parsed.markdown,
-    };
 }
 
-async function callGeminiForArticle(systemPrompt: string, userPrompt: string): Promise<GeneratedArticle | null> {
-    const baseInstructions = `
-Consignes de sortie :
-- Génère un titre (45 caractères max) et une description courte (1-2 phrases) cohérents avec l'article.
-- Réponds UNIQUEMENT avec un objet JSON valide de la forme {"title": "...", "description": "...", "markdown": "..."}.
-- Ne renvoie rien d'autre que cet objet JSON. Le champ "markdown" doit contenir l'article complet.`;
-
-    const finalUserPrompt = `${userPrompt}
-${baseInstructions}`;
-
-    const gemini = getGeminiClient();
-    const response = await gemini.models.generateContent({
-        model: process.env.GEMINI_MODEL ?? "gemini-2.5-flash",
-        contents: [{role: "user", parts: [{text: finalUserPrompt}]}],
-        config: {
-            systemInstruction: systemPrompt,
-            temperature: 0.4,
-            responseMimeType: "application/json",
-            maxOutputTokens: MAX_ARTICLE_OUTPUT_TOKENS,
-        },
+async function publishArticleReadyEvent(
+    userId: string,
+    payload: {
+        resourceId: string;
+        requestId?: string | null;
+        userJobId: string;
+        scope: string;
+        type: string;
+        title: string;
+        description: string | null;
+        auto_display: boolean;
+    },
+) {
+    const published = await publishRedisRealtimeEvent({
+        userId,
+        eventType: "content.available",
+        payload,
     });
 
-    const raw = response.text?.trim() ?? "";
-    if (!raw) {
-        return null;
+    if (!published) {
+        realtimeBus.publishToUser(userId, "content.available", payload);
     }
-
-    const cleaned = raw.trim()
-        .replace(/^```(?:json)?/i, "")
-        .replace(/```$/, "")
-        .trim();
-
-    let parsed: Partial<GeneratedArticle> | null = null;
-    try {
-        parsed = JSON.parse(cleaned) as Partial<GeneratedArticle>;
-    } catch (err) {
-        return null;
-    }
-    if (!parsed.markdown || !parsed.title || !parsed.description) {
-        return null;
-    }
-
-    return {
-        title: parsed.title,
-        description: parsed.description,
-        markdown: parsed.markdown,
-    };
 }
 
 async function saveLearningResourceFromArticle(
@@ -446,6 +366,7 @@ async function saveLearningResourceFromArticle(
     article: GeneratedArticle,
     quizContext: any,
     lang: string,
+    options: {notify?: boolean; requestId?: string | null} = {},
 ) {
     // Titre simple basé sur le job + date ou score
     const fallbackTitle = `Plan d'apprentissage personnalisé - ${quizContext.globalSummary.jobTitle}`;
@@ -472,6 +393,10 @@ async function saveLearningResourceFromArticle(
             description,
             content: article.markdown,
             languageCode: lang,
+            estimatedDuration: article.estimatedDurationSeconds,
+            metadata: options.requestId
+                ? {requestId: options.requestId}
+                : undefined,
             // userJobId,
             // jobId: userJob.jobId,
             userJob: {
@@ -488,15 +413,18 @@ async function saveLearningResourceFromArticle(
         },
     });
 
-    realtimeBus.publishToUser(userId, 'content.available', {
-        resourceId: resource.id,
-        userJobId,
-        scope: resource.scope,
-        type: resource.type,
-        title: resource.title,
-        description: resource.description,
-        auto_display: true,
-    });
+    if (options.notify ?? true) {
+        await publishArticleReadyEvent(userId, {
+            resourceId: resource.id,
+            requestId: options.requestId ?? null,
+            userJobId,
+            scope: resource.scope,
+            type: resource.type,
+            title: resource.title,
+            description: resource.description,
+            auto_display: true,
+        });
+    }
 
     return resource;
 }

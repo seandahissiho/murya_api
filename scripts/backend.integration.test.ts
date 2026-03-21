@@ -14,6 +14,7 @@ process.env.RUN_WORKERS = "false";
 const app = require("../src/index").default as Express;
 const moduleService = require("../src/services/modules.services") as typeof import("../src/services/modules.services");
 const rewardsService = require("../src/services/rewards.services") as typeof import("../src/services/rewards.services");
+const resourceGenerationService = require("../src/services/resource_generation.service") as typeof import("../src/services/resource_generation.service");
 const searchService = require("../src/services/search.services") as typeof import("../src/services/search.services");
 const uploadService = require("../src/services/upload.services") as typeof import("../src/services/upload.services");
 const auditLogService = require("../src/services/audit_logs.services") as typeof import("../src/services/audit_logs.services");
@@ -368,6 +369,105 @@ test("POST /api/rewards/:id/purchase returns 200 for idempotent responses", asyn
                 },
             },
             wallet: {diamonds: 70},
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("POST /api/resources/generate returns 202 with the on-demand generation receipt", async () => {
+    let receivedArgs: unknown[] | null = null;
+    const restores = [
+        ...createAuthPatches(),
+        patch(auditLogService, "createAuditLog", async () => true),
+        patch(resourceGenerationService, "requestResourceGeneration", async (...args: unknown[]) => {
+            receivedArgs = args;
+            return {
+                requestId: "request-1",
+                status: "QUEUED",
+                type: "podcast",
+                topic: "Forecasting",
+                level: "advanced",
+                userJobId: "user-job-1",
+                costDiamonds: 2000,
+                wallet: {diamonds: 6400},
+            };
+        }),
+    ];
+
+    try {
+        const response = await requestJson("/api/resources/generate", {
+            method: "POST",
+            headers: {
+                Authorization: "Bearer signed-token",
+                "Content-Type": "application/json",
+                "Idempotency-Key": "idem-resource-1",
+                "Accept-Language": "fr-FR",
+            },
+            body: JSON.stringify({
+                type: "podcast",
+                topic: "Forecasting",
+                level: "advanced",
+            }),
+        });
+
+        assert.equal(response.status, 202);
+        assert.deepEqual(response.body, {
+            requestId: "request-1",
+            status: "QUEUED",
+            type: "podcast",
+            topic: "Forecasting",
+            level: "advanced",
+            userJobId: "user-job-1",
+            costDiamonds: 2000,
+            wallet: {diamonds: 6400},
+        });
+        assert.deepEqual(receivedArgs, [
+            "user-1",
+            {type: "podcast", topic: "Forecasting", level: "advanced"},
+            "idem-resource-1",
+            "fr",
+        ]);
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("GET /api/resources/generations/:requestId returns the tracked generation state", async () => {
+    const restores = [
+        ...createAuthPatches(),
+        patch(auditLogService, "createAuditLog", async () => true),
+        patch(resourceGenerationService, "getResourceGenerationStatus", async () => ({
+            id: "request-2",
+            status: "FAILED",
+            type: "video",
+            topic: "Negotiation",
+            level: "intermediate",
+            errorCode: "FFMPEG_UNAVAILABLE",
+            errorMessage: "ffmpeg is missing on the worker runtime.",
+            refunded: true,
+            wallet: {diamonds: 8000},
+        })),
+    ];
+
+    try {
+        const response = await requestJson("/api/resources/generations/request-2", {
+            headers: {
+                Authorization: "Bearer signed-token",
+            },
+        });
+
+        assert.equal(response.status, 200);
+        assert.deepEqual(response.body, {
+            id: "request-2",
+            status: "FAILED",
+            type: "video",
+            topic: "Negotiation",
+            level: "intermediate",
+            errorCode: "FFMPEG_UNAVAILABLE",
+            errorMessage: "ffmpeg is missing on the worker runtime.",
+            refunded: true,
+            wallet: {diamonds: 8000},
         });
     } finally {
         restoreAll(restores);

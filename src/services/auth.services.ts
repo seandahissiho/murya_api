@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import {prisma} from "../config/db";
 import {updateLoginStreak} from "./quests.services";
+import {normalizeTimezone, parseBirthDateInput} from "../utils/timezone";
 
 const SALT_ROUNDS = 10;
 
@@ -32,6 +33,7 @@ export const register = async (
     phone?: string,
     deviceId?: string,
     rawPassword?: string,
+    timezone?: string,
 ): Promise<User> => {
     if (!email && !phone && deviceId) {
         const exist = await prisma.user.findUnique({
@@ -53,12 +55,13 @@ export const register = async (
             password: hash,
             // birthDate,
             isAdmin: false, // Par défaut, l'utilisateur n'est pas admin
-            isActive: true, // Par défaut, l'utilisateur n'est pas actif
-            lastLogin: null, // Pas de date de dernier login à l'inscription
-            avatarUrl: null, // Pas d'avatar par défaut
-            roleId: await getDefaultRole(), // Récupérer le rôle par défaut
-        }
-    });
+              isActive: true, // Par défaut, l'utilisateur n'est pas actif
+              lastLogin: null, // Pas de date de dernier login à l'inscription
+              avatarUrl: null, // Pas d'avatar par défaut
+              timezone: normalizeTimezone(timezone),
+              roleId: await getDefaultRole(), // Récupérer le rôle par défaut
+          }
+      });
 };
 
 // Connexion : validation, update lastLogin et émission d'un JWT
@@ -134,15 +137,18 @@ export const login = async (
         throw new Error('Failed to generate refresh token');
     }
 
-    await prisma.user.update({
-        where: {id: user.id},
-        data: {
-            refreshToken: refresh_token,
-            lastLogin: new Date()
-        },
-    });
+      const effectiveTimezone = normalizeTimezone(timezone ?? user.timezone);
 
-    await updateLoginStreak(user.id, timezone);
+      await prisma.user.update({
+          where: {id: user.id},
+          data: {
+              refreshToken: refresh_token,
+              lastLogin: new Date(),
+              timezone: effectiveTimezone,
+          },
+      });
+
+      await updateLoginStreak(user.id, effectiveTimezone);
 
     return {access_token, refresh_token}
 };
@@ -222,6 +228,7 @@ export const updateMe = async (
         birthDate?: string | Date | null;
         genre?: Genre | string | null;
         preferredLangCode?: string | null;
+        timezone?: string | null;
     },
 ): Promise<User> => {
     const updateData: any = {
@@ -234,10 +241,11 @@ export const updateMe = async (
     if (data.phone !== undefined) updateData.phone = data.phone;
     if (data.avatarUrl !== undefined) updateData.avatarUrl = data.avatarUrl;
     if (data.birthDate !== undefined) {
-        updateData.birthDate = data.birthDate ? new Date(data.birthDate) : null;
+        updateData.birthDate = data.birthDate ? parseBirthDateInput(data.birthDate) : null;
     }
     if (data.genre !== undefined) updateData.genre = data.genre;
     if (data.preferredLangCode !== undefined) updateData.preferredLangCode = data.preferredLangCode;
+    if (data.timezone !== undefined) updateData.timezone = normalizeTimezone(data.timezone);
 
     const user = await prisma.user.update({
         where: {id: userId},

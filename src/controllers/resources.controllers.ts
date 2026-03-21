@@ -1,8 +1,10 @@
 import {NextFunction, Request, Response} from 'express';
 import {getSingleParam, sendResponse} from '../utils/helpers';
 import * as resourceService from '../services/resources.services';
+import * as resourceGenerationService from '../services/resource_generation.service';
 import {detectLanguage} from "../middlewares/i18n";
 import {MURYA_ERROR} from "../constants/errorCodes";
+import {sendHandledError} from "../utils/serviceError";
 
 export const collectResource = async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -114,5 +116,46 @@ export const likeResource = async (req: Request, res: Response, next: NextFuncti
         return sendResponse(res, 400, {
             code: MURYA_ERROR.INVALID_REQUEST,
         });
+    }
+};
+
+export const generateResource = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = (req as any).user?.userId;
+        if (!userId) {
+            return sendResponse(res, 401, {code: MURYA_ERROR.AUTH_REQUIRED});
+        }
+
+        const idempotencyKey = req.get("Idempotency-Key") || req.get("idempotency-key");
+        const lang = await detectLanguage(req);
+        const receipt = await resourceGenerationService.requestResourceGeneration(
+            userId,
+            req.body,
+            idempotencyKey ?? "",
+            lang,
+        );
+
+        return sendResponse(res, 202, receipt);
+    } catch (err) {
+        return sendHandledError(res, err, "generateResource error:");
+    }
+};
+
+export const getGenerationStatus = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const userId = (req as any).user?.userId;
+        const requestId = getSingleParam(req.params.requestId);
+
+        if (!userId) {
+            return sendResponse(res, 401, {code: MURYA_ERROR.AUTH_REQUIRED});
+        }
+        if (!requestId) {
+            return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
+        }
+
+        const status = await resourceGenerationService.getResourceGenerationStatus(userId, requestId);
+        return sendResponse(res, 200, status);
+    } catch (err) {
+        return sendHandledError(res, err, "getGenerationStatus error:");
     }
 };

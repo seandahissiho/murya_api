@@ -33,6 +33,7 @@ export const register = async (req: Request<any, any, RegisterDto>, res: Respons
             dto.phone,
             dto.deviceId,
             dto.password,
+            dto.timezone,
         );
 
         const {access_token, refresh_token} = await authService.login(

@@ -1,4 +1,5 @@
 import {Response} from 'express';
+import {subscribeToRedisRealtimeEvents} from '../config/redis';
 import {RealtimeEventType} from './realtime.types';
 import {createEventId, sendEnvelope} from './sse.helpers';
 
@@ -61,8 +62,25 @@ const publishToUser = (userId: string, eventType: RealtimeEventType, payload: un
     broadcastToUser(userId, eventType, payload);
 };
 
+let redisRelayStarted = false;
+
+const startRedisRealtimeRelay = async () => {
+    if (redisRelayStarted) {
+        return;
+    }
+
+    const subscriber = await subscribeToRedisRealtimeEvents(async (event) => {
+        publishToUser(event.userId, event.eventType, event.payload);
+    });
+
+    if (subscriber) {
+        redisRelayStarted = true;
+    }
+};
+
 export const realtimeBus = {
     addConnection,
     removeConnection,
     publishToUser,
+    startRedisRealtimeRelay,
 };

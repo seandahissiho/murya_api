@@ -24,4 +24,5 @@ export interface UpdateMeDto {
     birthDate?: string | Date | null;
     genre?: string | null;
     preferredLangCode?: string | null;
+    timezone?: string | null;
 }

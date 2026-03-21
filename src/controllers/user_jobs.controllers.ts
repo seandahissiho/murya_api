@@ -7,7 +7,8 @@ import {MURYA_ERROR} from "../constants/errorCodes";
 import {sendHandledError} from "../utils/serviceError";
 
 // 👉 Optionnel : validation simple de format
-const LOCAL_DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/;
+const UTC_DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/;
+const LOCAL_DATETIME_REGEX = UTC_DATETIME_REGEX;
 
 export const retrieveCurrentUserJob = async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -190,6 +191,7 @@ export const retrieveDailyQuizForJob = async (req: Request, res: Response, next:
     try {
         const userId = (req as any).user?.userId;
         const jobId = getSingleParam(req.params.jobId);
+        const timezone = typeof req.query.timezone === "string" ? req.query.timezone : undefined;
         if (!jobId) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
@@ -197,7 +199,7 @@ export const retrieveDailyQuizForJob = async (req: Request, res: Response, next:
             return sendResponse(res, 401, {code: MURYA_ERROR.AUTH_REQUIRED});
         }
 
-        const quiz = await jobService.retrieveDailyQuizForJob(jobId, userId, await detectLanguage(req));
+        const quiz = await jobService.retrieveDailyQuizForJob(jobId, userId, await detectLanguage(req), timezone);
         if (quiz === undefined) {
             return sendResponse(res, 404, {code: MURYA_ERROR.NOT_FOUND});
         }
@@ -218,7 +220,7 @@ export const saveDailyQuizAnswers = async (req: Request, res: Response, next: Ne
         const doneAt : any = typeof req.body.doneAt === 'string' ? req.body.doneAt : undefined;
         const timezone = typeof req.body.timezone === 'string' ? req.body.timezone : undefined;
 
-        if (doneAt && !LOCAL_DATETIME_REGEX.test(doneAt)) {
+        if (doneAt && !UTC_DATETIME_REGEX.test(doneAt)) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
 
@@ -372,12 +374,12 @@ export const previewCompetencyProfile = async (req: Request, res: Response, next
         if (!userId) {
             return sendResponse(res, 401, {code: MURYA_ERROR.AUTH_REQUIRED});
         }
-        if (fromParam && !LOCAL_DATETIME_REGEX.test(fromParam)) {
-            return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
-        }
-        if (toParam && !LOCAL_DATETIME_REGEX.test(toParam)) {
-            return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
-        }
+          if (fromParam && !UTC_DATETIME_REGEX.test(fromParam)) {
+              return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
+          }
+          if (toParam && !UTC_DATETIME_REGEX.test(toParam)) {
+              return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
+          }
 
         const profile = await jobService.getPreviewCompetencyProfile(
             userId,

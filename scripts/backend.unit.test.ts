@@ -18,6 +18,7 @@ const serviceErrorUtils = require("../src/utils/serviceError") as typeof import(
 const commonUtils = require("../src/utils/common") as typeof import("../src/utils/common");
 const modulesControllers = require("../src/controllers/modules.controllers") as typeof import("../src/controllers/modules.controllers");
 const rewardsService = require("../src/services/rewards.services") as typeof import("../src/services/rewards.services");
+const resourceGenerationService = require("../src/services/resource_generation.service") as typeof import("../src/services/resource_generation.service");
 const moduleService = require("../src/services/modules.services") as typeof import("../src/services/modules.services");
 const searchService = require("../src/services/search.services") as typeof import("../src/services/search.services");
 const uploadService = require("../src/services/upload.services") as typeof import("../src/services/upload.services");
@@ -26,6 +27,7 @@ const i18n = require("../src/middlewares/i18n") as typeof import("../src/middlew
 const auditLogMiddleware = require("../src/middlewares/auditLog") as typeof import("../src/middlewares/auditLog");
 const auditLogService = require("../src/services/audit_logs.services") as typeof import("../src/services/audit_logs.services");
 const db = require("../src/config/db") as typeof import("../src/config/db");
+const redisConfig = require("../src/config/redis") as typeof import("../src/config/redis");
 const currencyLedger = require("../src/utils/currencyLedger") as typeof import("../src/utils/currencyLedger");
 const rewardsUtils = require("../src/utils/rewards") as typeof import("../src/utils/rewards");
 const translate = require("../src/i18n/translate") as typeof import("../src/i18n/translate");
@@ -937,6 +939,246 @@ test("purchaseReward queues external fulfillment and returns a FULFILLING purcha
             purchaseId: "purchase-2",
             providerKey: "provider-1",
             externalProductId: "ext-1",
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("requestResourceGeneration rejects requests when the wallet balance is insufficient", async () => {
+    const restores = [
+        patch(db.prisma, "$transaction", async (callback: (tx: any) => Promise<unknown>) => callback({
+            resourceGenerationRequest: {
+                findUnique: async () => null,
+                create: async () => {
+                    throw new Error("request should not be created");
+                },
+            },
+            userJob: {
+                findFirst: async () => ({
+                    id: "user-job-1",
+                    scope: "JOB",
+                    jobId: "job-1",
+                    jobFamilyId: null,
+                    job: {id: "job-1", title: "Data Analyst", slug: "data-analyst"},
+                    jobFamily: null,
+                    selectedJobs: [],
+                }),
+            },
+        })),
+        patch(currencyLedger, "getDiamondsBalance", async () => 500),
+    ];
+
+    try {
+        await assert.rejects(
+            () => resourceGenerationService.requestResourceGeneration(
+                "user-1",
+                {type: "article", topic: "Pivot tables", level: "beginner"},
+                "idem-low-wallet",
+                "fr",
+            ),
+            (err: unknown) =>
+                err instanceof serviceErrorUtils.ServiceError
+                && err.status === 409
+                && err.code === MURYA_ERROR.NOT_ENOUGH_DIAMONDS,
+        );
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("requestResourceGeneration returns the existing request for the same idempotency key without re-enqueueing", async () => {
+    const existingRequest = {
+        id: "request-1",
+        userId: "user-1",
+        userJobId: "user-job-1",
+        type: "ARTICLE",
+        topic: "Pivot tables",
+        level: "beginner",
+        lang: "fr",
+        status: "QUEUED",
+        costDiamonds: 1000,
+        refunded: false,
+        resourceId: null,
+        errorCode: null,
+        errorMessage: null,
+    };
+
+    const restores = [
+        patch(db.prisma, "$transaction", async (callback: (tx: any) => Promise<unknown>) => callback({
+            resourceGenerationRequest: {
+                findUnique: async () => existingRequest,
+            },
+        })),
+        patch(currencyLedger, "getDiamondsBalance", async () => 4200),
+        patch(redisConfig, "enqueueMciJob", async () => {
+            throw new Error("enqueue should not be called for idempotent requests");
+        }),
+    ];
+
+    try {
+        const receipt = await resourceGenerationService.requestResourceGeneration(
+            "user-1",
+            {type: "article", topic: "Pivot tables", level: "beginner"},
+            "idem-existing",
+            "fr",
+        );
+
+        assert.deepEqual(receipt, {
+            requestId: "request-1",
+            status: "QUEUED",
+            type: "article",
+            topic: "Pivot tables",
+            level: "beginner",
+            userJobId: "user-job-1",
+            costDiamonds: 1000,
+            wallet: {diamonds: 4200},
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("requestResourceGeneration marks the request as failed and refunds immediately when enqueueing fails", async () => {
+    const createdRequest = {
+        id: "request-2",
+        userId: "user-1",
+        userJobId: "user-job-1",
+        type: "ARTICLE",
+        topic: "Pivot tables",
+        level: "beginner",
+        lang: "fr",
+        status: "QUEUED",
+        costDiamonds: 1000,
+        refunded: false,
+        resourceId: null,
+        errorCode: null,
+        errorMessage: null,
+    };
+    const failedRequest = {
+        ...createdRequest,
+        status: "FAILED",
+        refunded: true,
+        errorCode: "ENQUEUE_FAILED",
+        errorMessage: "Impossible d'enregistrer la génération dans la file Redis.",
+    };
+
+    let transactionCalls = 0;
+    const ledgerDeltas: number[] = [];
+    const realtimeEvents: unknown[] = [];
+    const restores = [
+        patch(db.prisma, "$transaction", async (callback: (tx: any) => Promise<unknown>) => {
+            transactionCalls += 1;
+            if (transactionCalls === 1) {
+                return callback({
+                    resourceGenerationRequest: {
+                        findUnique: async () => null,
+                        create: async () => createdRequest,
+                    },
+                    userJob: {
+                        findFirst: async () => ({
+                            id: "user-job-1",
+                            scope: "JOB",
+                            jobId: "job-1",
+                            jobFamilyId: null,
+                            job: {id: "job-1", title: "Data Analyst", slug: "data-analyst"},
+                            jobFamily: null,
+                            selectedJobs: [],
+                        }),
+                    },
+                });
+            }
+
+            return callback({
+                resourceGenerationRequest: {
+                    findUnique: async () => createdRequest,
+                    update: async () => failedRequest,
+                },
+            });
+        }),
+        patch(currencyLedger, "getDiamondsBalance", async () => 5000),
+        patch(currencyLedger, "applyDiamondsLedgerDelta", async (_tx: any, entry: {delta: number}) => {
+            ledgerDeltas.push(entry.delta);
+            return entry.delta < 0 ? 4000 : 5000;
+        }),
+        patch(redisConfig, "enqueueMciJob", async () => false),
+        patch(redisConfig, "publishRedisRealtimeEvent", async (event: unknown) => {
+            realtimeEvents.push(event);
+            return true;
+        }),
+    ];
+
+    try {
+        const receipt = await resourceGenerationService.requestResourceGeneration(
+            "user-1",
+            {type: "article", topic: "Pivot tables", level: "beginner"},
+            "idem-enqueue-failure",
+            "fr",
+        );
+
+        assert.deepEqual(ledgerDeltas, [-1000, 1000]);
+        assert.deepEqual(receipt, {
+            requestId: "request-2",
+            status: "FAILED",
+            type: "article",
+            topic: "Pivot tables",
+            level: "beginner",
+            userJobId: "user-job-1",
+            costDiamonds: 1000,
+            wallet: {diamonds: 5000},
+        });
+        assert.equal(realtimeEvents.length, 1);
+        assert.deepEqual(realtimeEvents[0], {
+            userId: "user-1",
+            eventType: "content.failed",
+            payload: {
+                requestId: "request-2",
+                type: "article",
+                message: "Impossible d'enregistrer la génération dans la file Redis.",
+                refunded: true,
+                wallet: {diamonds: 5000},
+                errorCode: "ENQUEUE_FAILED",
+            },
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("getResourceGenerationStatus exposes the terminal request state and wallet", async () => {
+    const restores = [
+        patch(db.prisma.resourceGenerationRequest, "findFirst", async () => ({
+            id: "request-3",
+            userId: "user-1",
+            userJobId: "user-job-1",
+            type: "PODCAST",
+            topic: "Forecasting",
+            level: "advanced",
+            lang: "fr",
+            status: "FAILED",
+            costDiamonds: 2000,
+            refunded: true,
+            resourceId: null,
+            errorCode: "TTS_FAILED",
+            errorMessage: "Le provider TTS est indisponible.",
+        })),
+        patch(currencyLedger, "getDiamondsBalance", async () => 7300),
+    ];
+
+    try {
+        const status = await resourceGenerationService.getResourceGenerationStatus("user-1", "request-3");
+
+        assert.deepEqual(status, {
+            id: "request-3",
+            status: "FAILED",
+            type: "podcast",
+            topic: "Forecasting",
+            level: "advanced",
+            resourceId: undefined,
+            errorCode: "TTS_FAILED",
+            errorMessage: "Le provider TTS est indisponible.",
+            refunded: true,
+            wallet: {diamonds: 7300},
         });
     } finally {
         restoreAll(restores);

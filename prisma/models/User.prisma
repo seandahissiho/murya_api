@@ -12,6 +12,7 @@ model User {
   createdAt                  DateTime                 @default(now()) @db.Timestamp(0)
   updatedAt                  DateTime                 @default(now()) @updatedAt @db.Timestamp(0)
   lastLogin                  DateTime?                @db.Timestamp(0) // date de dernière connexion
+  timezone                   String                   @default("UTC") @db.VarChar(64)
   avatarUrl                  String?
   birthDate                  DateTime?                @db.Timestamp(0)
   genre                      Genre?                   @default(UNDEFINED) // genre de l'utilisateur

@@ -14,7 +14,7 @@ import {getTranslationsMap} from "../i18n/translate";
 import {MURYA_ERROR} from "../constants/errorCodes";
 import {applyDiamondsLedgerDelta, getDiamondsBalance, syncUserDiamondsCache} from "../utils/currencyLedger";
 
-const buildVisibilityFilter = (now: Date): Prisma.RewardWhereInput => ({
+const buildUtcVisibilityFilter = (now: Date): Prisma.RewardWhereInput => ({
     AND: [
         {isActive: true},
         {
@@ -32,7 +32,7 @@ const buildVisibilityFilter = (now: Date): Prisma.RewardWhereInput => ({
     ],
 });
 
-const isRewardVisible = (reward: Reward, now: Date) => {
+const isRewardVisibleAtUtcInstant = (reward: Reward, now: Date) => {
     if (!reward.isActive) {
         return false;
     }
@@ -160,7 +160,7 @@ export const listRewards = async (
     const diamonds = await getDiamondsBalance(prisma, userId);
     const now = new Date();
     const skip = (page - 1) * limit;
-    const where: Prisma.RewardWhereInput = buildVisibilityFilter(now);
+    const where: Prisma.RewardWhereInput = buildUtcVisibilityFilter(now);
     const andFilters: Prisma.RewardWhereInput[] = Array.isArray(where.AND)
         ? [...where.AND]
         : where.AND
@@ -197,7 +197,7 @@ export const listRewards = async (
     );
 
     const items = rewards.map((reward) => {
-        const visible = isRewardVisible(reward, now);
+        const visible = isRewardVisibleAtUtcInstant(reward, now);
         let reason = "OK";
         if (!visible) {
             reason = "INACTIVE";
@@ -243,7 +243,7 @@ export const getRewardDetails = async (userId: string, rewardId: string, lang: s
     const reward = await prisma.reward.findFirst({
         where: {
             id: rewardId,
-            ...buildVisibilityFilter(now),
+            ...buildUtcVisibilityFilter(now),
         },
         include: {address: true},
     });
@@ -327,7 +327,7 @@ export const purchaseReward = async (
                         throw new ServiceError("Récompense introuvable.", 404, MURYA_ERROR.REWARD_NOT_FOUND);
                     }
 
-                    if (!isRewardVisible(reward as Reward, now)) {
+                    if (!isRewardVisibleAtUtcInstant(reward as Reward, now)) {
                         throw new ServiceError("Récompense inactive.", 400, MURYA_ERROR.REWARD_NOT_ACTIVE);
                     }
 
