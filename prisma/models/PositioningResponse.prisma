@@ -1,0 +1,11 @@
+model PositioningResponse {
+  id         String              @id @default(cuid())
+  createdAt  DateTime            @default(now()) @db.Timestamp(0)
+  questionId String
+  text       String              @db.Text
+  isCorrect  Boolean
+  metadata   Json?
+  question   PositioningQuestion @relation(fields: [questionId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+
+  @@index([questionId])
+}

@@ -25,6 +25,7 @@ model UserJob {
   quizzes           UserQuiz[]
   competencies      UserJobCompetency[]
   learningResources LearningResource[]
+  resourceGenerationRequests ResourceGenerationRequest[]
   leagueHistories   UserJobLeagueHistory[]
   kiviats           UserJobKiviat[]
   userJobQuests     UserJobQuest[]

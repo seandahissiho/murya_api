@@ -58,6 +58,7 @@ model User {
   userStreaks                UserStreak[]
   currencyLedgers            CurrencyLedger[]
   rewardPurchases            RewardPurchase[]
+  resourceGenerationRequests ResourceGenerationRequest[]
   userQuests                 UserQuest[]
   userQuestGroups            UserQuestGroup[]
   auditLogs                  AuditLog[]

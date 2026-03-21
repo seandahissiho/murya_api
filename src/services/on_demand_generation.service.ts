@@ -29,7 +29,6 @@ import {
 } from "./media_render.service";
 import {uploadFileToObjectStorage} from "./object_storage.service";
 import {
-    markResourceGenerationCompleted,
     markResourceGenerationProcessing,
 } from "./resource_generation.service";
 
@@ -350,57 +349,102 @@ const createLearningResourceForRequest = async ({
     thumbnailUrl?: string;
     metadata?: Record<string, unknown>;
 }) => {
-    const resource = await prisma.learningResource.create({
-        data: {
-            scope: "USER_JOB",
-            type: request.type,
-            source: "AI_GENERATED",
-            title,
-            description,
-            content,
-            mediaUrl,
-            thumbnailUrl,
-            languageCode,
-            estimatedDuration,
-            metadata: {
-                generationRequestId: request.id,
-                requestId: request.id,
-                topic: request.topic,
-                level: request.level,
-                ...(metadata ?? {}),
+    return prisma.$transaction(async (tx) => {
+        const latestRequest = await tx.resourceGenerationRequest.findUnique({
+            where: {id: request.id},
+            select: {
+                id: true,
+                status: true,
+                resourceId: true,
             },
-            userJob: {
-                connect: {id: request.userJobId},
-            },
-            ...(request.userJob.jobId
-                ? {
-                    job: {
-                        connect: {id: request.userJob.jobId},
-                    },
-                }
-                : request.userJob.jobFamilyId
+        });
+
+        if (!latestRequest) {
+            throw new Error(`ResourceGenerationRequest not found: ${request.id}`);
+        }
+
+        if (latestRequest.status === ResourceGenerationStatus.COMPLETED && latestRequest.resourceId) {
+            const existingResource = await tx.learningResource.findUnique({
+                where: {id: latestRequest.resourceId},
+                select: {
+                    id: true,
+                    userJobId: true,
+                    scope: true,
+                    type: true,
+                    title: true,
+                    description: true,
+                },
+            });
+
+            if (!existingResource) {
+                throw new Error(`LearningResource not found for completed request: ${request.id}`);
+            }
+
+            return existingResource;
+        }
+
+        const resource = await tx.learningResource.create({
+            data: {
+                scope: "USER_JOB",
+                type: request.type,
+                source: "AI_GENERATED",
+                title,
+                description,
+                content,
+                mediaUrl,
+                thumbnailUrl,
+                languageCode,
+                estimatedDuration,
+                metadata: {
+                    generationRequestId: request.id,
+                    requestId: request.id,
+                    topic: request.topic,
+                    level: request.level,
+                    ...(metadata ?? {}),
+                },
+                userJob: {
+                    connect: {id: request.userJobId},
+                },
+                ...(request.userJob.jobId
                     ? {
-                        jobFamily: {
-                            connect: {id: request.userJob.jobFamilyId},
+                        job: {
+                            connect: {id: request.userJob.jobId},
                         },
                     }
-                    : {}),
-            createdBy: {
-                connect: {id: request.userId},
+                    : request.userJob.jobFamilyId
+                        ? {
+                            jobFamily: {
+                                connect: {id: request.userJob.jobFamilyId},
+                            },
+                        }
+                        : {}),
+                createdBy: {
+                    connect: {id: request.userId},
+                },
             },
-        },
-        select: {
-            id: true,
-            userJobId: true,
-            scope: true,
-            type: true,
-            title: true,
-            description: true,
-        },
-    });
+            select: {
+                id: true,
+                userJobId: true,
+                scope: true,
+                type: true,
+                title: true,
+                description: true,
+            },
+        });
 
-    await markResourceGenerationCompleted(request.id, resource.id);
-    return resource;
+        await tx.resourceGenerationRequest.update({
+            where: {id: request.id},
+            data: {
+                status: ResourceGenerationStatus.COMPLETED,
+                resourceId: resource.id,
+                completedAt: new Date(),
+                errorCode: null,
+                errorMessage: null,
+            },
+        });
+
+        return resource;
+    });
 };
 
 const normalizePodcastOutput = (output: PodcastOutput, fallbackLang: string): PodcastOutput => {

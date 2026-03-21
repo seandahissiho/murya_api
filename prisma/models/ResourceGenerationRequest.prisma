@@ -1,0 +1,29 @@
+model ResourceGenerationRequest {
+  id             String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId         String                   @db.Uuid
+  userJobId      String                   @db.Uuid
+  resourceId     String?                  @unique @db.Uuid
+  type           LearningResourceType
+  topic          String                   @db.VarChar(255)
+  level          String                   @db.VarChar(80)
+  lang           String                   @db.VarChar(16)
+  status         ResourceGenerationStatus @default(QUEUED)
+  costDiamonds   Int
+  idempotencyKey String                   @db.VarChar(80)
+  refunded       Boolean                  @default(false)
+  errorCode      String?                  @db.VarChar(120)
+  errorMessage   String?                  @db.Text
+  createdAt      DateTime                 @default(now()) @db.Timestamp(0)
+  updatedAt      DateTime                 @default(now()) @updatedAt @db.Timestamp(0)
+  queuedAt       DateTime                 @default(now()) @db.Timestamp(0)
+  startedAt      DateTime?                @db.Timestamp(0)
+  completedAt    DateTime?                @db.Timestamp(0)
+  failedAt       DateTime?                @db.Timestamp(0)
+  user           User                     @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  userJob        UserJob                  @relation(fields: [userJobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+
+  @@unique([userId, idempotencyKey], map: "ResourceGenerationRequest_userId_idempotencyKey_key")
+  @@index([userId, createdAt], map: "idx_resource_generation_request_user")
+  @@index([userJobId, createdAt], map: "idx_resource_generation_request_user_job")
+  @@index([status, createdAt], map: "idx_resource_generation_request_status")
+}

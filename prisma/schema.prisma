@@ -7,25 +7,21 @@ generator client {
   previewFeatures = ["postgresqlExtensions"]
   binaryTargets   = ["native", "debian-openssl-1.1.x", "debian-openssl-3.0.x"]
 }
-
 datasource db {
   provider   = "postgresql"
   url        = env("DATABASE_URL")
   directUrl  = env("DIRECT_URL") // direct (migrations)
   extensions = [pgcrypto] // or [uuid‑ossp]
 }
-
 enum permissions_action {
   CREATE
   READ
   UPDATE
   DELETE
 }
-
 enum permissions_entity {
   USER
 }
-
 enum NotificationCategory {
   SYSTEM
   USER
@@ -47,27 +43,23 @@ enum NotificationCategory {
   FEEDBACK
   OTHER
 }
-
 enum NotificationType {
   INFO
   WARNING
   ERROR
   SUCCESS
 }
-
 enum Genre {
   MALE
   FEMALE
   UNDEFINED
 }
-
 enum CompetencyType {
   // savoir-faire
   HARD_SKILL
   // savoir-être
   SOFT_SKILL
 }
-
 enum Level {
   EASY
   MEDIUM
@@ -75,7 +67,6 @@ enum Level {
   EXPERT
   MIX
 }
-
 enum CompetencyRating {
   TRES_BON
   BON
@@ -83,7 +74,6 @@ enum CompetencyRating {
   MAUVAIS
   TRES_MAUVAIS
 }
-
 enum QuizQuestionType {
   single_choice
   multiple_choice
@@ -91,18 +81,15 @@ enum QuizQuestionType {
   short_answer
   fill_in_the_blank
 }
-
 enum UserJobStatus {
   TARGET // a job the user is preparing for
   CURRENT // job they currently have
   PAST // job they had in the past
 }
-
 enum UserJobScope {
   JOB
   JOB_FAMILY
 }
-
 enum LeagueTier {
   IRON // Fer
   BRONZE // Bronze
@@ -115,54 +102,45 @@ enum LeagueTier {
   GRANDMASTER // Grand Maître
   CHALLENGER // Challenger
 }
-
 enum JobProgressionLevel {
   BEGINNER
   JUNIOR
   MIDLEVEL
   SENIOR
 }
-
 enum UserQuizStatus {
   ASSIGNED
   STARTED
   COMPLETED
   EXPIRED
 }
-
 enum QuizType {
   POSITIONING
   DAILY
 }
-
 enum StreakType {
   LOGIN_DAILY
 }
-
 enum QuestPeriod {
   DAILY
   WEEKLY
   MONTHLY
   ONCE
 }
-
 enum QuestStatus {
   ACTIVE
   COMPLETED
   CLAIMED
   EXPIRED
 }
-
 enum QuestScope {
   USER
   USER_JOB
 }
-
 enum CurrencyType {
   DIAMONDS
   LEAGUE_POINTS
 }
-
 enum RewardKind {
   CINEMA
   CONCERT
@@ -171,19 +149,16 @@ enum RewardKind {
   THEME_PARK
   OTHER
 }
-
 enum RewardFulfillmentMode {
   LOCAL
   EXTERNAL
 }
-
 enum RewardRedeemMethod {
   NONE
   CODE
   QR_CODE
   LINK
 }
-
 enum RewardPurchaseStatus {
   CONFIRMED
   FULFILLING
@@ -194,38 +169,32 @@ enum RewardPurchaseStatus {
   FAILED
   EXPIRED
 }
-
 enum QuestCategory {
   MAIN
   BRANCH
   COLLECTION
   SHARE
 }
-
 enum LearningResourceType {
   ARTICLE
   PODCAST
   VIDEO
 }
-
 enum LearningResourceScope {
   JOB_DEFAULT // Ressource par défaut liée au Job (visible pour tous les UserJob du job)
   USER_JOB // Ressource personnalisée pour un UserJob précis
 }
-
 enum LearningResourceSource {
   SYSTEM_DEFAULT // créée à la main / seed
   AI_GENERATED // générée par l'IA
   EXTERNAL_LINK // lien externe (YouTube, podcast hébergé ailleurs, etc.)
 }
-
 enum ResourceGenerationStatus {
   QUEUED
   PROCESSING
   COMPLETED
   FAILED
 }
-
 enum KBSourceType {
   ARTICLE
   VIDEO
@@ -235,7 +204,6 @@ enum KBSourceType {
   MURYA_GENERATED
   OTHER
 }
-
 enum KBTagType {
   JOB
   COMPETENCY
@@ -245,78 +213,68 @@ enum KBTagType {
   LEVEL
   FORMAT
 }
-
 enum PositioningDifficulty {
   EASY
   MEDIUM
   DIFFICULT
   EXPERT
 }
-
 enum ModuleStatus {
   ACTIVE
   INACTIVE
   ARCHIVED
 }
-
 enum ModuleVisibility {
   PUBLIC
   PRIVATE
   RESTRICTED
 }
-
 enum UserModuleStatus {
   ACTIVE
   INACTIVE
   HIDDEN
 }
-
 enum LandingModuleAddedBy {
   SYSTEM
   USER
 }
-
 enum LandingModuleAction {
   ADD
   REMOVE
 }
-
 enum LandingModuleActor {
   SYSTEM
   USER
 }
-
 model Address {
-  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  ref           String    @unique
-  name          String?   @unique
-  shortName     String?
-  street        String
-  zip           String?
-  city          String
-  countryId     String // ← Foreign key column
-  status        Int       @default(1) // 1 = actif, 0 = inactif
-  isVirtual     Boolean?  @default(false) // false = interne, true = externe
-  googleMapsUrl String?   @db.VarChar(700)
-  googlePlaceId String?   @db.VarChar(128)
-  latitude      Float?
-  longitude     Float?
-  createdAt     DateTime  @default(now()) @db.Timestamp(0)
-  updatedAt     DateTime  @default(now()) @updatedAt @db.Timestamp(0)
-  createdById   String?   @db.Uuid // identifiant de l'utilisateur qui a créé cette adresse
-  updatedById   String?   @db.Uuid // identifiant de l'utilisateur qui a mis à jour cette adresse
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ref         String    @unique
+  name        String?   @unique
+  shortName   String?
+  street      String
+  zip         String?
+  city        String
+  countryId   String // ← Foreign key column
+  status      Int       @default(1) // 1 = actif, 0 = inactif
+  isVirtual   Boolean?  @default(false) // false = interne, true = externe
+  googleMapsUrl String? @db.VarChar(700)
+  googlePlaceId String? @db.VarChar(128)
+  latitude    Float?
+  longitude   Float?
+  createdAt   DateTime  @default(now()) @db.Timestamp(0)
+  updatedAt   DateTime  @default(now()) @updatedAt @db.Timestamp(0)
+  createdById String?   @db.Uuid // identifiant de l'utilisateur qui a créé cette adresse
+  updatedById String?   @db.Uuid // identifiant de l'utilisateur qui a mis à jour cette adresse
   // Metadata for auditing
   // Relations
-  country       Country   @relation(fields: [countryId], references: [isoCode], onUpdate: Cascade, onDelete: NoAction) // ← Relation to Country model
-  companies     Company[] // Entreprises associées à cette adresse
-  users         User[] // Utilisateurs associés à cette adresse
-  rewards       Reward[]
-  createdBy     User?     @relation(name: "AddressCreatedBy", fields: [createdById], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "FK_addresses_created_by")
-  updatedBy     User?     @relation(name: "AddressUpdatedBy", fields: [updatedById], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "FK_addresses_updated_by")
-
+  country     Country   @relation(fields: [countryId], references: [isoCode], onUpdate: Cascade, onDelete: NoAction) // ← Relation to Country model
+  companies   Company[] // Entreprises associées à cette adresse
+  users       User[] // Utilisateurs associés à cette adresse
+  rewards     Reward[]
+  createdBy   User?     @relation(name: "AddressCreatedBy", fields: [createdById], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "FK_addresses_created_by")
+  updatedBy   User?     @relation(name: "AddressUpdatedBy", fields: [updatedById], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "FK_addresses_updated_by")
   @@unique([street, zip, city, countryId], map: "unique_address")
 }
-
 model AuditLog {
   id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   actorUserId String?  @db.Uuid
@@ -333,12 +291,10 @@ model AuditLog {
   query       Json?
   createdAt   DateTime @default(now()) @db.Timestamp(0)
   actorUser   User?    @relation(fields: [actorUserId], references: [id], onUpdate: Cascade, onDelete: SetNull)
-
   @@index([actorUserId, createdAt], map: "idx_audit_log_actor_created_at")
   @@index([createdAt], map: "idx_audit_log_created_at")
   @@index([route], map: "idx_audit_log_route")
 }
-
 model Company {
   id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name        String        @unique(map: "company_name") @db.VarChar(255)
@@ -366,18 +322,15 @@ model Company {
   updatedBy   User?         @relation(name: "ClientCompanyUpdatedBy", fields: [updatedById], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "FK_companies_updated_by")
   users       CompanyUser[]
 }
-
 model CompanyUser {
   companyId String  @db.Uuid
   userId    String  @db.Uuid
   role      String? @db.VarChar(64) // "ADMIN", "MEMBER", ...
   company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
   user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
-
   @@id([companyId, userId])
   @@index([userId])
 }
-
 model CompetenciesFamily {
   id             String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name           String                  @unique(map: "competencies_family_name") @db.VarChar(255)
@@ -392,7 +345,6 @@ model CompetenciesFamily {
   kiviats        JobKiviat[]
   userJobKiviats UserJobKiviat[]
 }
-
 model CompetenciesSubFamily {
   id                       String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name                     String                   @db.VarChar(255)
@@ -407,11 +359,9 @@ model CompetenciesSubFamily {
   competencies             Competency[]             @relation("CompetenciesSubFamilies")
   jobs                     Job[]                    @relation("JobCompetenciesSubfamilies")
   jobSubfamilyCompetencies JobSubfamilyCompetency[]
-
   // Unicité dans le scope d'une famille
   @@unique([familyId, name], map: "uq_subfamily_family_name")
 }
-
 model Competency {
   id                       String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name                     String                   @db.VarChar(255)
@@ -428,10 +378,8 @@ model Competency {
   quizQuestions            QuizQuestion[]           @relation("CompetencyQuizQuestions")
   userJobCompetencies      UserJobCompetency[]
   jobSubfamilyCompetencies JobSubfamilyCompetency[]
-
   @@index([name], map: "idx_competency_name")
 }
-
 model Country {
   // id                 String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name        String
@@ -446,10 +394,8 @@ model Country {
   updatedById String?   @db.Uuid // ID de l'utilisateur qui a mis à jour le pays
   createdBy   User?     @relation(name: "CountryCreatedBy", fields: [createdById], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "FK_countries_created_by")
   updatedBy   User?     @relation(name: "CountryUpdatedBy", fields: [updatedById], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "FK_countries_updated_by")
-
   @@index([name], map: "idx_countries_name")
 }
-
 model CurrencyLedger {
   id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId    String       @db.Uuid
@@ -460,11 +406,9 @@ model CurrencyLedger {
   refId     String       @db.Uuid
   createdAt DateTime     @default(now()) @db.Timestamp(0)
   user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-
   @@unique([currency, refType, refId])
   @@index([userId, createdAt])
 }
-
 model Job {
   id                       String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   jobFamilyId              String?                  @db.Uuid
@@ -491,10 +435,8 @@ model Job {
   learningResources        LearningResource[]
   jobSubfamilyCompetencies JobSubfamilyCompetency[]
   kiviats                  JobKiviat[]
-
   @@index([jobFamilyId])
 }
-
 model JobFamily {
   id                String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name              String             @unique(map: "job_family_name") @db.VarChar(255)
@@ -507,7 +449,6 @@ model JobFamily {
   learningResources LearningResource[]
   quizzes           Quiz[]
 }
-
 model JobKiviat {
   id                   String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   jobId                String              @db.Uuid
@@ -521,12 +462,10 @@ model JobKiviat {
   // Relations
   job                  Job                 @relation(fields: [jobId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "FK_job_kiviat_job_id")
   competenciesFamily   CompetenciesFamily  @relation(fields: [competenciesFamilyId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "FK_job_kiviat_family_id")
-
   @@unique([jobId, competenciesFamilyId, level], map: "UQ_job_kiviat_job_family_level")
   @@index([jobId], map: "IDX_job_kiviat_job_id")
   @@index([competenciesFamilyId], map: "IDX_job_kiviat_family_id")
 }
-
 model JobSubfamilyCompetency {
   jobId        String                @db.Uuid
   subFamilyId  String                @db.Uuid
@@ -534,59 +473,313 @@ model JobSubfamilyCompetency {
   job          Job                   @relation(fields: [jobId], references: [id])
   subFamily    CompetenciesSubFamily @relation(fields: [subFamilyId], references: [id])
   competency   Competency            @relation(fields: [competencyId], references: [id])
-
   @@id([jobId, subFamilyId, competencyId])
   // Interdit une compétence dans 2 sous-familles pour un même job :
   @@unique([jobId, competencyId])
 }
-
+model KBChunk {
+  id         String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  createdAt  DateTime     @default(now()) @db.Timestamp(0)
+  documentId String       @db.Uuid
+  indexInDoc Int
+  text       String       @db.Text
+  embedding  Json?
+  document   KBDocument   @relation(fields: [documentId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  tags       KBChunkTag[]
+  @@unique([documentId, indexInDoc])
+  @@index([documentId])
+}
+model KBChunkTag {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  createdAt  DateTime  @default(now()) @db.Timestamp(0)
+  chunkId    String    @db.Uuid
+  tagType    KBTagType
+  tagValue   String    @db.Text
+  confidence Float?
+  chunk      KBChunk   @relation(fields: [chunkId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  @@unique([chunkId, tagType, tagValue])
+  @@index([tagType, tagValue])
+  @@index([chunkId, tagType])
+}
+model KBDocument {
+  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  createdAt     DateTime        @default(now()) @db.Timestamp(0)
+  updatedAt     DateTime        @default(now()) @updatedAt @db.Timestamp(0)
+  title         String          @db.Text
+  sourceType    KBSourceType
+  sourceUrl     String?         @db.Text
+  language      String?         @default("fr") @db.Text
+  rawText       String          @db.Text
+  formattedText String?         @db.Text
+  chunks        KBChunk[]
+  tags          KBDocumentTag[]
+}
+model KBDocumentTag {
+  id         String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  createdAt  DateTime   @default(now()) @db.Timestamp(0)
+  documentId String     @db.Uuid
+  tagType    KBTagType
+  tagValue   String     @db.Text
+  confidence Float?
+  document   KBDocument @relation(fields: [documentId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  @@unique([documentId, tagType, tagValue])
+  @@index([tagType, tagValue])
+  @@index([documentId, tagType])
+}
 model Language {
   code           String  @id @db.VarChar(16) // ex: "en", "fr", "fr-FR"
   name           String
   isDefault      Boolean @default(false)
   usersPreferred User[]  @relation("UserPreferredLanguage")
 }
-
 model LearningResource {
-  id                    String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  id                String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   // Scope & typage
-  scope                 LearningResourceScope  @default(USER_JOB)
-  type                  LearningResourceType   @default(ARTICLE)
-  source                LearningResourceSource @default(AI_GENERATED)
+  scope             LearningResourceScope  @default(USER_JOB)
+  type              LearningResourceType   @default(ARTICLE)
+  source            LearningResourceSource @default(AI_GENERATED)
   // Liens métier
-  jobId                 String?                @db.Uuid // pour les ressources par défaut (et/ou redondance pour les ressources user)
-  jobFamilyId           String?                @db.Uuid // pour les ressources par défaut d'une famille de métiers
-  userJobId             String?                @db.Uuid // pour les ressources personnalisées
+  jobId             String?                @db.Uuid // pour les ressources par défaut (et/ou redondance pour les ressources user)
+  jobFamilyId       String?                @db.Uuid // pour les ressources par défaut d'une famille de métiers
+  userJobId         String?                @db.Uuid // pour les ressources personnalisées
   // Contenu
-  title                 String                 @db.VarChar(255)
-  slug                  String?                @unique @db.VarChar(255)
-  description           String?                @db.Text
-  content               String?                @db.Text // article, script de podcast, transcript de vidéo, etc.
-  mediaUrl              String?                @db.VarChar(1024) // URL audio/vidéo si besoin
-  thumbnailUrl          String?                @db.VarChar(1024)
-  languageCode          String?                @db.VarChar(16)
-  estimatedDuration     Int? // en secondes
-  metadata              Json? // pour stocker n’importe quel extra (IDs IA, tags, etc.)
+  title             String                 @db.VarChar(255)
+  slug              String?                @unique @db.VarChar(255)
+  description       String?                @db.Text
+  content           String?                @db.Text // article, script de podcast, transcript de vidéo, etc.
+  mediaUrl          String?                @db.VarChar(1024) // URL audio/vidéo si besoin
+  thumbnailUrl      String?                @db.VarChar(1024)
+  languageCode      String?                @db.VarChar(16)
+  estimatedDuration Int? // en secondes
+  metadata          Json? // pour stocker n’importe quel extra (IDs IA, tags, etc.)
   // Audit
-  createdAt             DateTime               @default(now()) @db.Timestamp(0)
-  updatedAt             DateTime               @default(now()) @updatedAt @db.Timestamp(0)
-  collectedAt           DateTime?              @db.Timestamp(0)
-  createdById           String?                @db.Uuid
-  updatedById           String?                @db.Uuid
+  createdAt         DateTime               @default(now()) @db.Timestamp(0)
+  updatedAt         DateTime               @default(now()) @updatedAt @db.Timestamp(0)
+  collectedAt       DateTime?              @db.Timestamp(0)
+  createdById       String?                @db.Uuid
+  updatedById       String?                @db.Uuid
   // Relations
-  job                   Job?                   @relation(fields: [jobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-  jobFamily             JobFamily?             @relation(fields: [jobFamilyId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-  userJob               UserJob?               @relation(fields: [userJobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-  createdBy             User?                  @relation(name: "LearningResourceCreatedBy", fields: [createdById], references: [id], onUpdate: Cascade, onDelete: SetNull)
-  updatedBy             User?                  @relation(name: "LearningResourceUpdatedBy", fields: [updatedById], references: [id], onUpdate: Cascade, onDelete: SetNull)
+  job               Job?                   @relation(fields: [jobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  jobFamily         JobFamily?             @relation(fields: [jobFamilyId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  userJob           UserJob?               @relation(fields: [userJobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  createdBy         User?                  @relation(name: "LearningResourceCreatedBy", fields: [createdById], references: [id], onUpdate: Cascade, onDelete: SetNull)
+  updatedBy         User?                  @relation(name: "LearningResourceUpdatedBy", fields: [updatedById], references: [id], onUpdate: Cascade, onDelete: SetNull)
   userLearningResources UserLearningResource[]
-
   @@index([jobId], map: "idx_learning_resource_job")
   @@index([jobFamilyId], map: "idx_learning_resource_job_family")
   @@index([userJobId], map: "idx_learning_resource_user_job")
   @@index([scope, type], map: "idx_learning_resource_scope_type")
 }
-
+model Module {
+  id               String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug             String                   @unique @db.VarChar(255)
+  name             String                   @db.VarChar(255)
+  description      String?                  @db.Text
+  status           ModuleStatus             @default(ACTIVE)
+  visibility       ModuleVisibility         @default(PUBLIC)
+  defaultOnLanding Boolean                  @default(false)
+  createdAt        DateTime                 @default(now()) @db.Timestamp(0)
+  updatedAt        DateTime                 @default(now()) @updatedAt @db.Timestamp(0)
+  userModules      UserModule[]
+  landingModules   UserLandingModule[]
+  landingEvents    UserLandingModuleEvent[]
+  @@index([status], map: "idx_module_status")
+  @@index([visibility], map: "idx_module_visibility")
+}
+model Notification {
+  id                     String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  title                  String                  @db.VarChar(255)
+  content                String?                 @db.Text
+  is_important           Boolean                 @default(false) @db.Boolean
+  category               NotificationCategory    @default(OTHER)
+  createdAt              DateTime                @default(now()) @db.Timestamp(0)
+  updatedAt              DateTime                @default(now()) @updatedAt @db.Timestamp(0)
+  notificationRecipients NotificationRecipient[]
+}
+model NotificationRecipient {
+  notificationId String       @db.Uuid
+  userId         String       @db.Uuid
+  notification   Notification @relation(fields: [notificationId], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "notifications_recipients_ibfk_1")
+  user           User         @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "notifications_recipients_ibfk_2")
+  is_read        Boolean      @default(false) @db.Boolean
+  @@id([notificationId, userId])
+  @@index([userId], map: "userId")
+}
+model NotificationTemplate {
+  id        String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  key       String               @unique @db.VarChar(255) // e.g. "USER.WELCOME"
+  category  NotificationCategory @default(OTHER)
+  type      NotificationType     @default(INFO)
+  createdAt DateTime             @default(now()) @db.Timestamp(0)
+  updatedAt DateTime             @default(now()) @updatedAt @db.Timestamp(0)
+}
+model Permissions {
+  id        String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roleId    String?            @db.Uuid
+  entity    permissions_entity
+  action    permissions_action
+  createdAt DateTime           @default(now()) @db.Timestamp(0)
+  updatedAt DateTime           @default(now()) @updatedAt @db.Timestamp(0)
+  role      Role?              @relation(fields: [roleId], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "permissions_role_id_foreign")
+  @@unique([roleId, action, entity], map: "unique_role_action_entity")
+  @@index([roleId], map: "permissions_role_id_index")
+}
+model PositioningQuestion {
+  id                 String                @id
+  createdAt          DateTime              @default(now()) @db.Timestamp(0)
+  updatedAt          DateTime              @default(now()) @updatedAt @db.Timestamp(0)
+  jobSlug            String                @db.Text
+  jobTitle           String                @db.Text
+  competencySlug     String                @db.Text
+  difficulty         PositioningDifficulty
+  text               String                @db.Text
+  timeLimitInSeconds Int
+  points             Int
+  mediaUrl           String?               @db.Text
+  metadata           Json?
+  responses          PositioningResponse[]
+  @@index([jobSlug])
+  @@index([competencySlug])
+}
+model PositioningResponse {
+  id         String              @id @default(cuid())
+  createdAt  DateTime            @default(now()) @db.Timestamp(0)
+  questionId String
+  text       String              @db.Text
+  isCorrect  Boolean
+  metadata   Json?
+  question   PositioningQuestion @relation(fields: [questionId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  @@index([questionId])
+}
+model QuestDefinition {
+  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code          String            @unique @db.VarChar(80)
+  title         String            @db.VarChar(160)
+  description   String?           @db.Text
+  period        QuestPeriod
+  category      QuestCategory     @default(BRANCH)
+  scope         QuestScope        @default(USER_JOB)
+  eventKey      String            @db.VarChar(80)
+  targetCount   Int               @default(1)
+  meta          Json?
+  isActive      Boolean           @default(true)
+  parentId      String?           @db.Uuid
+  parent        QuestDefinition?  @relation("QuestBranches", fields: [parentId], references: [id])
+  branches      QuestDefinition[] @relation("QuestBranches")
+  uiOrder       Int               @default(0)
+  createdAt     DateTime          @default(now()) @db.Timestamp(0)
+  updatedAt     DateTime          @default(now()) @updatedAt @db.Timestamp(0)
+  rewards       QuestReward[]
+  userJobQuests UserJobQuest[]
+  userQuests    UserQuest[]
+  questGroups   QuestGroupItem[]
+  @@index([isActive, period])
+  @@index([parentId])
+}
+model QuestGroup {
+  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String           @unique @db.VarChar(80)
+  title       String           @db.VarChar(160)
+  description String?          @db.Text
+  scope       QuestScope       @default(USER_JOB)
+  period      QuestPeriod      @default(MONTHLY)
+  meta        Json?
+  isActive    Boolean          @default(true)
+  uiOrder     Int              @default(0)
+  createdAt   DateTime         @default(now()) @db.Timestamp(0)
+  updatedAt   DateTime         @default(now()) @updatedAt @db.Timestamp(0)
+  items       QuestGroupItem[]
+  userGroups  UserQuestGroup[]
+  @@index([isActive])
+}
+model QuestGroupItem {
+  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  questGroupId      String          @db.Uuid
+  questDefinitionId String          @db.Uuid
+  isRequired        Boolean         @default(true)
+  uiOrder           Int             @default(0)
+  questGroup        QuestGroup      @relation(fields: [questGroupId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  questDefinition   QuestDefinition @relation(fields: [questDefinitionId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  @@unique([questGroupId, questDefinitionId])
+  @@index([questGroupId])
+  @@index([questDefinitionId])
+}
+model QuestReward {
+  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  questDefinitionId String          @db.Uuid
+  currency          CurrencyType
+  amount            Int             @default(0)
+  createdAt         DateTime        @default(now()) @db.Timestamp(0)
+  questDefinition   QuestDefinition @relation(fields: [questDefinitionId], references: [id], onDelete: Cascade)
+  @@index([questDefinitionId])
+}
+model Quiz {
+  id          String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobId       String?    @db.Uuid
+  jobFamilyId String?    @db.Uuid
+  title       String?
+  description String?
+  level       Level      @default(EASY)
+  type        QuizType   @default(POSITIONING)
+  isActive    Boolean    @default(true)
+  createdAt   DateTime   @default(now()) @db.Timestamp(0)
+  updatedAt   DateTime   @updatedAt @db.Timestamp(0)
+  items       QuizItem[]
+  job         Job?       @relation("JobQuizzes", fields: [jobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  jobFamily   JobFamily? @relation(fields: [jobFamilyId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  quizzes     UserQuiz[]
+}
+model QuizItem {
+  quizId             String       @db.Uuid
+  questionId         String       @db.Uuid
+  index              Int
+  pointsOverride     Int?
+  timeLimitOverrideS Int?
+  createdAt          DateTime     @default(now()) @db.Timestamp(0)
+  quiz               Quiz         @relation(fields: [quizId], references: [id], onDelete: Cascade)
+  question           QuizQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  @@id([quizId, questionId])
+  @@unique([quizId, index])
+  @@index([questionId])
+}
+model QuizQuestion {
+  id                String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  competencyId      String           @db.Uuid
+  text              String
+  level             Level
+  type              QuizQuestionType @default(single_choice)
+  mediaUrl          String           @default("")
+  metadata          Json?
+  createdAt         DateTime         @default(now()) @db.Timestamp(0)
+  updatedAt         DateTime         @updatedAt @db.Timestamp(0)
+  defaultTimeLimitS Int              @default(30)
+  defaultPoints     Int              @default(1)
+  irtB              Float            @default(0)
+  irtA              Float            @default(1)
+  irtC              Float            @default(0)
+  calibratedAt      DateTime?        @db.Timestamp(0)
+  exposureCount     Int              @default(0)
+  isBankActive      Boolean          @default(true)
+  userAnswers       UserQuizAnswer[]
+  competency        Competency       @relation("CompetencyQuizQuestions", fields: [competencyId], references: [id])
+  responses         QuizResponse[]
+  items             QuizItem[]
+  @@index([competencyId])
+}
+model QuizResponse {
+  id            String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  questionId    String                 @db.Uuid
+  text          String
+  metadata      Json?
+  isCorrect     Boolean                @default(false)
+  index         Int                    @default(0)
+  createdAt     DateTime               @default(now()) @db.Timestamp(0)
+  updatedAt     DateTime               @updatedAt @db.Timestamp(0)
+  // Relations
+  question      QuizQuestion           @relation(fields: [questionId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  answerOptions UserQuizAnswerOption[]
+  @@index([questionId])
+}
 model ResourceGenerationRequest {
   id             String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId         String                   @db.Uuid
@@ -610,278 +803,66 @@ model ResourceGenerationRequest {
   failedAt       DateTime?                @db.Timestamp(0)
   user           User                     @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   userJob        UserJob                  @relation(fields: [userJobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@unique([userId, idempotencyKey], map: "ResourceGenerationRequest_userId_idempotencyKey_key")
   @@index([userId, createdAt], map: "idx_resource_generation_request_user")
   @@index([userJobId, createdAt], map: "idx_resource_generation_request_user_job")
   @@index([status, createdAt], map: "idx_resource_generation_request_status")
 }
-
-model Module {
-  id               String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  slug             String                   @unique @db.VarChar(255)
-  name             String                   @db.VarChar(255)
-  description      String?                  @db.Text
-  status           ModuleStatus             @default(ACTIVE)
-  visibility       ModuleVisibility         @default(PUBLIC)
-  defaultOnLanding Boolean                  @default(false)
-  createdAt        DateTime                 @default(now()) @db.Timestamp(0)
-  updatedAt        DateTime                 @default(now()) @updatedAt @db.Timestamp(0)
-  userModules      UserModule[]
-  landingModules   UserLandingModule[]
-  landingEvents    UserLandingModuleEvent[]
-
-  @@index([status], map: "idx_module_status")
-  @@index([visibility], map: "idx_module_visibility")
-}
-
-model Notification {
-  id                     String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  title                  String                  @db.VarChar(255)
-  content                String?                 @db.Text
-  is_important           Boolean                 @default(false) @db.Boolean
-  category               NotificationCategory    @default(OTHER)
-  createdAt              DateTime                @default(now()) @db.Timestamp(0)
-  updatedAt              DateTime                @default(now()) @updatedAt @db.Timestamp(0)
-  notificationRecipients NotificationRecipient[]
-}
-
-model NotificationRecipient {
-  notificationId String       @db.Uuid
-  userId         String       @db.Uuid
-  notification   Notification @relation(fields: [notificationId], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "notifications_recipients_ibfk_1")
-  user           User         @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "notifications_recipients_ibfk_2")
-  is_read        Boolean      @default(false) @db.Boolean
-
-  @@id([notificationId, userId])
-  @@index([userId], map: "userId")
-}
-
-model NotificationTemplate {
-  id        String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  key       String               @unique @db.VarChar(255) // e.g. "USER.WELCOME"
-  category  NotificationCategory @default(OTHER)
-  type      NotificationType     @default(INFO)
-  createdAt DateTime             @default(now()) @db.Timestamp(0)
-  updatedAt DateTime             @default(now()) @updatedAt @db.Timestamp(0)
-}
-
-model Permissions {
-  id        String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  roleId    String?            @db.Uuid
-  entity    permissions_entity
-  action    permissions_action
-  createdAt DateTime           @default(now()) @db.Timestamp(0)
-  updatedAt DateTime           @default(now()) @updatedAt @db.Timestamp(0)
-  role      Role?              @relation(fields: [roleId], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "permissions_role_id_foreign")
-
-  @@unique([roleId, action, entity], map: "unique_role_action_entity")
-  @@index([roleId], map: "permissions_role_id_index")
-}
-
-model QuestDefinition {
-  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  code          String            @unique @db.VarChar(80)
-  title         String            @db.VarChar(160)
-  description   String?           @db.Text
-  period        QuestPeriod
-  category      QuestCategory     @default(BRANCH)
-  scope         QuestScope        @default(USER_JOB)
-  eventKey      String            @db.VarChar(80)
-  targetCount   Int               @default(1)
-  meta          Json?
-  isActive      Boolean           @default(true)
-  parentId      String?           @db.Uuid
-  parent        QuestDefinition?  @relation("QuestBranches", fields: [parentId], references: [id])
-  branches      QuestDefinition[] @relation("QuestBranches")
-  uiOrder       Int               @default(0)
-  createdAt     DateTime          @default(now()) @db.Timestamp(0)
-  updatedAt     DateTime          @default(now()) @updatedAt @db.Timestamp(0)
-  rewards       QuestReward[]
-  userJobQuests UserJobQuest[]
-  userQuests    UserQuest[]
-  questGroups   QuestGroupItem[]
-
-  @@index([isActive, period])
-  @@index([parentId])
-}
-
-model QuestGroup {
-  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  code        String           @unique @db.VarChar(80)
-  title       String           @db.VarChar(160)
-  description String?          @db.Text
-  scope       QuestScope       @default(USER_JOB)
-  period      QuestPeriod      @default(MONTHLY)
-  meta        Json?
-  isActive    Boolean          @default(true)
-  uiOrder     Int              @default(0)
-  createdAt   DateTime         @default(now()) @db.Timestamp(0)
-  updatedAt   DateTime         @default(now()) @updatedAt @db.Timestamp(0)
-  items       QuestGroupItem[]
-  userGroups  UserQuestGroup[]
-
-  @@index([isActive])
-}
-
-model QuestGroupItem {
-  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  questGroupId      String          @db.Uuid
-  questDefinitionId String          @db.Uuid
-  isRequired        Boolean         @default(true)
-  uiOrder           Int             @default(0)
-  questGroup        QuestGroup      @relation(fields: [questGroupId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-  questDefinition   QuestDefinition @relation(fields: [questDefinitionId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
-  @@unique([questGroupId, questDefinitionId])
-  @@index([questGroupId])
-  @@index([questDefinitionId])
-}
-
-model QuestReward {
-  id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  questDefinitionId String          @db.Uuid
-  currency          CurrencyType
-  amount            Int             @default(0)
-  createdAt         DateTime        @default(now()) @db.Timestamp(0)
-  questDefinition   QuestDefinition @relation(fields: [questDefinitionId], references: [id], onDelete: Cascade)
-
-  @@index([questDefinitionId])
-}
-
-model Quiz {
-  id          String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  jobId       String?    @db.Uuid
-  jobFamilyId String?    @db.Uuid
-  title       String?
-  description String?
-  level       Level      @default(EASY)
-  type        QuizType   @default(POSITIONING)
-  isActive    Boolean    @default(true)
-  createdAt   DateTime   @default(now()) @db.Timestamp(0)
-  updatedAt   DateTime   @updatedAt @db.Timestamp(0)
-  items       QuizItem[]
-  job         Job?       @relation("JobQuizzes", fields: [jobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-  jobFamily   JobFamily? @relation(fields: [jobFamilyId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-  quizzes     UserQuiz[]
-}
-
-model QuizItem {
-  quizId             String       @db.Uuid
-  questionId         String       @db.Uuid
-  index              Int
-  pointsOverride     Int?
-  timeLimitOverrideS Int?
-  createdAt          DateTime     @default(now()) @db.Timestamp(0)
-  quiz               Quiz         @relation(fields: [quizId], references: [id], onDelete: Cascade)
-  question           QuizQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
-
-  @@id([quizId, questionId])
-  @@unique([quizId, index])
-  @@index([questionId])
-}
-
-model QuizQuestion {
-  id                String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  competencyId      String           @db.Uuid
-  text              String
-  level             Level
-  type              QuizQuestionType @default(single_choice)
-  mediaUrl          String           @default("")
-  metadata          Json?
-  createdAt         DateTime         @default(now()) @db.Timestamp(0)
-  updatedAt         DateTime         @updatedAt @db.Timestamp(0)
-  defaultTimeLimitS Int              @default(30)
-  defaultPoints     Int              @default(1)
-  irtB              Float            @default(0)
-  irtA              Float            @default(1)
-  irtC              Float            @default(0)
-  calibratedAt      DateTime?        @db.Timestamp(0)
-  exposureCount     Int              @default(0)
-  isBankActive      Boolean          @default(true)
-  userAnswers       UserQuizAnswer[]
-  competency        Competency       @relation("CompetencyQuizQuestions", fields: [competencyId], references: [id])
-  responses         QuizResponse[]
-  items             QuizItem[]
-
-  @@index([competencyId])
-}
-
-model QuizResponse {
-  id            String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  questionId    String                 @db.Uuid
-  text          String
-  metadata      Json?
-  isCorrect     Boolean                @default(false)
-  index         Int                    @default(0)
-  createdAt     DateTime               @default(now()) @db.Timestamp(0)
-  updatedAt     DateTime               @updatedAt @db.Timestamp(0)
-  // Relations
-  question      QuizQuestion           @relation(fields: [questionId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-  answerOptions UserQuizAnswerOption[]
-
-  @@index([questionId])
-}
-
 model Reward {
-  id                 String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  code               String                @unique @db.VarChar(80)
-  title              String                @db.VarChar(160)
-  description        String?               @db.Text
-  kind               RewardKind            @default(OTHER)
-  city               String                @db.VarChar(120)
-  imageUrl           String                @db.VarChar(500)
-  addressId          String?               @db.Uuid
-  address            Address?              @relation(fields: [addressId], references: [id], onUpdate: Cascade, onDelete: SetNull)
-  costDiamonds       Int                   @default(0)
-  totalStock         Int?
-  remainingStock     Int                   @default(0)
-  isActive           Boolean               @default(true)
-  visibleFrom        DateTime?             @db.Timestamp(0)
-  visibleTo          DateTime?             @db.Timestamp(0)
-  fulfillmentMode    RewardFulfillmentMode @default(LOCAL)
-  providerKey        String?               @db.VarChar(80)
-  externalProductId  String?               @db.VarChar(120)
-  redeemMethod       RewardRedeemMethod    @default(CODE)
-  redeemInstructions String?               @db.Text
-  meta               Json?
-  createdAt          DateTime              @default(now()) @db.Timestamp(0)
-  updatedAt          DateTime              @default(now()) @updatedAt @db.Timestamp(0)
-  purchases          RewardPurchase[]
-
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String   @unique @db.VarChar(80)
+  title       String   @db.VarChar(160)
+  description String?  @db.Text
+  kind        RewardKind @default(OTHER)
+  city        String   @db.VarChar(120)
+  imageUrl    String   @db.VarChar(500)
+  addressId   String?  @db.Uuid
+  address     Address? @relation(fields: [addressId], references: [id], onUpdate: Cascade, onDelete: SetNull)
+  costDiamonds Int     @default(0)
+  totalStock     Int?
+  remainingStock Int   @default(0)
+  isActive     Boolean  @default(true)
+  visibleFrom  DateTime? @db.Timestamp(0)
+  visibleTo    DateTime? @db.Timestamp(0)
+  fulfillmentMode   RewardFulfillmentMode @default(LOCAL)
+  providerKey       String? @db.VarChar(80)
+  externalProductId String? @db.VarChar(120)
+  redeemMethod       RewardRedeemMethod @default(CODE)
+  redeemInstructions String? @db.Text
+  meta        Json?
+  createdAt   DateTime @default(now()) @db.Timestamp(0)
+  updatedAt   DateTime @default(now()) @updatedAt @db.Timestamp(0)
+  purchases   RewardPurchase[]
   @@index([isActive, city])
   @@index([kind])
   @@index([remainingStock])
   @@index([addressId])
 }
-
 model RewardPurchase {
-  id                String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId            String               @db.Uuid
-  rewardId          String               @db.Uuid
-  quantity          Int                  @default(1)
+  id                String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId            String @db.Uuid
+  rewardId          String @db.Uuid
+  quantity          Int    @default(1)
   unitCostDiamonds  Int
   totalCostDiamonds Int
   status            RewardPurchaseStatus @default(CONFIRMED)
-  idempotencyKey    String               @db.VarChar(80)
-  voucherCode       String?              @db.VarChar(120)
-  voucherQrPayload  String?              @db.Text
-  voucherLink       String?              @db.VarChar(700)
-  externalOrderId   String?              @db.VarChar(160)
+  idempotencyKey    String @db.VarChar(80)
+  voucherCode       String? @db.VarChar(120)
+  voucherQrPayload  String? @db.Text
+  voucherLink       String? @db.VarChar(700)
+  externalOrderId   String? @db.VarChar(160)
   providerRaw       Json?
-  purchasedAt       DateTime             @default(now()) @db.Timestamp(0)
-  readyAt           DateTime?            @db.Timestamp(0)
-  redeemedAt        DateTime?            @db.Timestamp(0)
-  cancelledAt       DateTime?            @db.Timestamp(0)
-  user              User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  reward            Reward               @relation(fields: [rewardId], references: [id], onDelete: Cascade)
-
+  purchasedAt       DateTime @default(now()) @db.Timestamp(0)
+  readyAt           DateTime? @db.Timestamp(0)
+  redeemedAt        DateTime? @db.Timestamp(0)
+  cancelledAt       DateTime? @db.Timestamp(0)
+  user              User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  reward            Reward @relation(fields: [rewardId], references: [id], onDelete: Cascade)
   @@unique([userId, idempotencyKey])
   @@index([userId, purchasedAt])
   @@index([rewardId, purchasedAt])
   @@index([status])
 }
-
 model Role {
   id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name        String        @unique(map: "role_name") @db.VarChar(255)
@@ -890,7 +871,6 @@ model Role {
   permissions Permissions[]
   users       User[]
 }
-
 model Translation {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   entity    String   @db.VarChar(64) // "Job", "JobFamily", "Competency", etc.
@@ -900,12 +880,10 @@ model Translation {
   value     String   @db.Text
   createdAt DateTime @default(now()) @db.Timestamp(0)
   updatedAt DateTime @default(now()) @updatedAt @db.Timestamp(0)
-
   @@unique([entity, entityId, field, langCode], map: "unique_translation_row")
   @@index([langCode], map: "idx_translation_lang")
   @@index([entity, field], map: "idx_translation_entity_field")
 }
-
 model UploadedFile {
   id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   createdById String?  @db.Uuid
@@ -919,11 +897,9 @@ model UploadedFile {
   // Relations
   createdBy   User?    @relation(name: "UploadedFileCreatedBy", fields: [createdById], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "FK_uploaded_files_created_by_id")
   updatedBy   User?    @relation(name: "UploadedFileUploadedBy", fields: [updatedById], references: [id], onUpdate: Cascade, onDelete: NoAction, map: "FK_uploaded_files_updated_by_id")
-
   @@index([createdById], map: "uploaded_files_created_by_id_index")
   @@index([updatedById], map: "uploaded_files_updated_by_id_index")
 }
-
 model User {
   id                         String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   firstname                  String?
@@ -988,13 +964,11 @@ model User {
   userQuests                 UserQuest[]
   userQuestGroups            UserQuestGroup[]
   auditLogs                  AuditLog[]
-
   @@unique([email], map: "unique_email_not_null")
   @@unique([phone], map: "unique_phone_not_null")
   @@unique([deviceId], map: "unique_device_not_null")
   @@index([preferredLangCode])
 }
-
 model UserJob {
   id                String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId            String                 @db.Uuid
@@ -1027,7 +1001,6 @@ model UserJob {
   kiviats           UserJobKiviat[]
   userJobQuests     UserJobQuest[]
   userQuestGroups   UserQuestGroup[]
-
   @@unique([userId, jobId], map: "unique_user_job")
   @@unique([userId, jobFamilyId], map: "unique_user_job_family")
   @@index([userId], map: "idx_user_job_user")
@@ -1035,7 +1008,6 @@ model UserJob {
   @@index([jobFamilyId], map: "idx_user_job_job_family")
   @@index([userId, status], map: "idx_user_job_user_status")
 }
-
 model UserJobCompetency {
   id              String                     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userJobId       String                     @db.Uuid
@@ -1061,19 +1033,17 @@ model UserJobCompetency {
   // Optionnel : niveau dérivé des scores (si tu veux mapper vers EASY/MEDIUM/HARD/EXPERT)
   level           Level?
   // Rating relatif au JobProgressionLevel (ex: JUNIOR -> TRES_BON, MIDLEVEL -> MOYEN)
-  rating          CompetencyRating           @default(MOYEN)
+  rating          CompetencyRating          @default(MOYEN)
   createdAt       DateTime                   @default(now()) @db.Timestamp(0)
   updatedAt       DateTime                   @default(now()) @updatedAt @db.Timestamp(0)
   // Relations
   userJob         UserJob                    @relation(fields: [userJobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   competency      Competency                 @relation(fields: [competencyId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   histories       UserJobCompetencyHistory[]
-
   @@unique([userJobId, competencyId], map: "unique_user_job_competency")
   @@index([userJobId], map: "idx_ujc_user_job")
   @@index([competencyId], map: "idx_ujc_competency")
 }
-
 model UserJobCompetencyHistory {
   id                  String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userJobCompetencyId String            @db.Uuid
@@ -1096,11 +1066,9 @@ model UserJobCompetencyHistory {
   // Relations
   userJobCompetency   UserJobCompetency @relation(fields: [userJobCompetencyId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   userQuiz            UserQuiz          @relation(fields: [userQuizId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@index([userJobCompetencyId, createdAt], map: "idx_ujc_history_timeline")
   @@index([userQuizId], map: "idx_ujc_history_user_quiz")
 }
-
 model UserJobKiviat {
   id                   String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userJobId            String                 @db.Uuid
@@ -1115,11 +1083,9 @@ model UserJobKiviat {
   userJob              UserJob                @relation(fields: [userJobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   competenciesFamily   CompetenciesFamily     @relation(fields: [competenciesFamilyId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   histories            UserJobKiviatHistory[]
-
   @@unique([userJobId, competenciesFamilyId], map: "unique_user_job_kiviat")
   @@index([userJobId], map: "idx_user_job_kiviat_user_job")
 }
-
 model UserJobKiviatHistory {
   id              String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userJobKiviatId String               @db.Uuid
@@ -1132,11 +1098,9 @@ model UserJobKiviatHistory {
   createdAt       DateTime             @default(now()) @db.Timestamp(0)
   userJobKiviat   UserJobKiviat        @relation(fields: [userJobKiviatId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   userQuiz        UserQuiz             @relation(fields: [userQuizId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@index([userJobKiviatId, createdAt], map: "idx_user_job_kiviat_history")
   @@index([userQuizId], map: "idx_user_job_kiviat_history_quiz")
 }
-
 model UserJobLeagueHistory {
   id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userJobId   String      @db.Uuid
@@ -1146,10 +1110,8 @@ model UserJobLeagueHistory {
   reason      String?     @db.VarChar(255) // "QUIZ_WON", "QUIZ_LOST", "MANUAL_ADJUSTMENT", etc.
   createdAt   DateTime    @default(now()) @db.Timestamp(0)
   userJob     UserJob     @relation(fields: [userJobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@index([userJobId, createdAt], map: "idx_league_history_user_job")
 }
-
 model UserJobQuest {
   id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userJobId         String          @db.Uuid
@@ -1165,11 +1127,9 @@ model UserJobQuest {
   updatedAt         DateTime        @default(now()) @updatedAt @db.Timestamp(0)
   userJob           UserJob         @relation(fields: [userJobId], references: [id], onDelete: Cascade)
   questDefinition   QuestDefinition @relation(fields: [questDefinitionId], references: [id], onDelete: Cascade)
-
   @@unique([userJobId, questDefinitionId, periodStartAt])
   @@index([userJobId, status, periodStartAt])
 }
-
 model UserJobSelectedJob {
   id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userJobId  String   @db.Uuid
@@ -1179,12 +1139,10 @@ model UserJobSelectedJob {
   updatedAt  DateTime @default(now()) @updatedAt @db.Timestamp(0)
   userJob    UserJob  @relation(fields: [userJobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   job        Job      @relation(fields: [jobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@unique([userJobId, jobId], map: "unique_user_job_selected_job")
   @@index([userJobId], map: "idx_user_job_selected_job_user_job")
   @@index([jobId], map: "idx_user_job_selected_job_job")
 }
-
 model UserLandingModule {
   id        String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId    String               @db.Uuid
@@ -1195,12 +1153,10 @@ model UserLandingModule {
   removedAt DateTime?            @db.Timestamp(0)
   user      User                 @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   module    Module               @relation(fields: [moduleId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@unique([userId, moduleId], map: "unique_user_landing_module")
   @@index([userId], map: "idx_user_landing_module_user")
   @@index([moduleId], map: "idx_user_landing_module_module")
 }
-
 model UserLandingModuleEvent {
   id        String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId    String              @db.Uuid
@@ -1211,12 +1167,10 @@ model UserLandingModuleEvent {
   metadata  Json?
   user      User                @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   module    Module              @relation(fields: [moduleId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@index([userId], map: "idx_user_landing_event_user")
   @@index([moduleId], map: "idx_user_landing_event_module")
   @@index([createdAt], map: "idx_user_landing_event_created_at")
 }
-
 model UserLearningResource {
   id           String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId       String           @db.Uuid
@@ -1232,13 +1186,11 @@ model UserLearningResource {
   updatedAt    DateTime         @default(now()) @updatedAt @db.Timestamp(0)
   user         User             @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   resource     LearningResource @relation(fields: [resourceId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@unique([userId, resourceId], map: "unique_user_learning_resource")
   @@index([userId], map: "idx_user_learning_resource_user")
   @@index([resourceId], map: "idx_user_learning_resource_resource")
   @@index([lastViewedAt], map: "idx_user_learning_resource_last_viewed_at")
 }
-
 model UserModule {
   id        String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId    String           @db.Uuid
@@ -1248,12 +1200,10 @@ model UserModule {
   updatedAt DateTime         @default(now()) @updatedAt @db.Timestamp(0)
   user      User             @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   module    Module           @relation(fields: [moduleId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@unique([userId, moduleId], map: "unique_user_module")
   @@index([userId], map: "idx_user_module_user")
   @@index([moduleId], map: "idx_user_module_module")
 }
-
 model UserQuest {
   id                String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId            String          @db.Uuid
@@ -1268,12 +1218,10 @@ model UserQuest {
   updatedAt         DateTime        @default(now()) @updatedAt @db.Timestamp(0)
   user              User            @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   questDefinition   QuestDefinition @relation(fields: [questDefinitionId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@unique([userId, questDefinitionId, periodStartAt])
   @@index([userId])
   @@index([questDefinitionId])
 }
-
 model UserQuestGroup {
   id                String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId            String      @db.Uuid
@@ -1293,13 +1241,11 @@ model UserQuestGroup {
   user              User        @relation(fields: [userId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   userJob           UserJob?    @relation(fields: [userJobId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   questGroup        QuestGroup  @relation(fields: [questGroupId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@unique([userId, userJobId, questGroupId, periodStartAt])
   @@index([userId])
   @@index([userJobId])
   @@index([questGroupId])
 }
-
 model UserQuiz {
   id                  String                     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userJobId           String                     @db.Uuid
@@ -1326,13 +1272,11 @@ model UserQuiz {
   answers             UserQuizAnswer[]
   competencyHistories UserJobCompetencyHistory[]
   kiviatHistories     UserJobKiviatHistory[]
-
   @@unique([userJobId, quizId], map: "unique_user_quiz_user_job_quiz")
   @@index([quizId], map: "idx_user_quiz_quiz")
   @@index([userJobId, status, type, assignedAt], map: "idx_user_quiz_core")
   @@index([userJobId, status, completedAt], map: "idx_user_quiz_completed_at")
 }
-
 model UserQuizAnswer {
   id             String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userQuizId     String                 @db.Uuid
@@ -1346,23 +1290,19 @@ model UserQuizAnswer {
   userQuiz       UserQuiz               @relation(fields: [userQuizId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   question       QuizQuestion           @relation(fields: [questionId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   options        UserQuizAnswerOption[]
-
   @@unique([userQuizId, questionId])
   @@index([userQuizId], map: "idx_user_quiz_answer_user_quiz")
   @@index([questionId], map: "idx_user_quiz_answer_question")
 }
-
 model UserQuizAnswerOption {
   userQuizAnswerId String         @db.Uuid
   responseId       String         @db.Uuid // QuizResponse.id
   // Relations
   answer           UserQuizAnswer @relation(fields: [userQuizAnswerId], references: [id], onUpdate: Cascade, onDelete: Cascade)
   response         QuizResponse   @relation(fields: [responseId], references: [id], onUpdate: Cascade, onDelete: Cascade)
-
   @@id([userQuizAnswerId, responseId])
   @@index([responseId], map: "idx_user_quiz_answer_option_response")
 }
-
 model UserStreak {
   id             String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   userId         String     @db.Uuid
@@ -1374,93 +1314,5 @@ model UserStreak {
   createdAt      DateTime   @default(now()) @db.Timestamp(0)
   updatedAt      DateTime   @default(now()) @updatedAt @db.Timestamp(0)
   user           User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-
   @@unique([userId, type])
-}
-
-model KBDocument {
-  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  createdAt     DateTime        @default(now()) @db.Timestamp(0)
-  updatedAt     DateTime        @default(now()) @updatedAt @db.Timestamp(0)
-  title         String
-  sourceType    KBSourceType
-  sourceUrl     String?
-  language      String?         @default("fr")
-  rawText       String
-  formattedText String?
-  chunks        KBChunk[]
-  tags          KBDocumentTag[]
-}
-
-model KBChunk {
-  id         String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  createdAt  DateTime     @default(now()) @db.Timestamp(0)
-  documentId String       @db.Uuid
-  document   KBDocument   @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  indexInDoc Int
-  text       String
-  embedding  Json?
-  tags       KBChunkTag[]
-
-  @@index([documentId])
-  @@unique([documentId, indexInDoc])
-}
-
-model KBDocumentTag {
-  id         String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  createdAt  DateTime     @default(now()) @db.Timestamp(0)
-  documentId String       @db.Uuid
-  document   KBDocument   @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  tagType    KBTagType
-  tagValue   String
-  confidence Float?
-
-  @@index([tagType, tagValue])
-  @@index([documentId, tagType])
-  @@unique([documentId, tagType, tagValue])
-}
-
-model KBChunkTag {
-  id         String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  createdAt  DateTime   @default(now()) @db.Timestamp(0)
-  chunkId    String     @db.Uuid
-  chunk      KBChunk    @relation(fields: [chunkId], references: [id], onDelete: Cascade)
-  tagType    KBTagType
-  tagValue   String
-  confidence Float?
-
-  @@index([tagType, tagValue])
-  @@index([chunkId, tagType])
-  @@unique([chunkId, tagType, tagValue])
-}
-
-model PositioningQuestion {
-  id                 String                @id @default(cuid())
-  createdAt          DateTime              @default(now()) @db.Timestamp(0)
-  updatedAt          DateTime              @default(now()) @updatedAt @db.Timestamp(0)
-  jobSlug            String
-  jobTitle           String
-  competencySlug     String
-  difficulty         PositioningDifficulty
-  text               String
-  timeLimitInSeconds Int
-  points             Int
-  mediaUrl           String?
-  metadata           Json?
-  responses          PositioningResponse[]
-
-  @@index([jobSlug])
-  @@index([competencySlug])
-}
-
-model PositioningResponse {
-  id         String              @id @default(cuid())
-  createdAt  DateTime            @default(now()) @db.Timestamp(0)
-  questionId String
-  question   PositioningQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
-  text       String
-  isCorrect  Boolean
-  metadata   Json?
-
-  @@index([questionId])
 }

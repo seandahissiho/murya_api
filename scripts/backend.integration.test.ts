@@ -433,6 +433,53 @@ test("POST /api/resources/generate returns 202 with the on-demand generation rec
     }
 });
 
+test("POST /api/resources/generate returns 503 when the request already failed synchronously", async () => {
+    const restores = [
+        ...createAuthPatches(),
+        patch(auditLogService, "createAuditLog", async () => true),
+        patch(resourceGenerationService, "requestResourceGeneration", async () => ({
+            requestId: "request-failed-1",
+            status: "FAILED",
+            type: "article",
+            topic: "Forecasting",
+            level: "advanced",
+            userJobId: "user-job-1",
+            costDiamonds: 1000,
+            wallet: {diamonds: 8400},
+        })),
+    ];
+
+    try {
+        const response = await requestJson("/api/resources/generate", {
+            method: "POST",
+            headers: {
+                Authorization: "Bearer signed-token",
+                "Content-Type": "application/json",
+                "Idempotency-Key": "idem-resource-failed",
+            },
+            body: JSON.stringify({
+                type: "article",
+                topic: "Forecasting",
+                level: "advanced",
+            }),
+        });
+
+        assert.equal(response.status, 503);
+        assert.deepEqual(response.body, {
+            requestId: "request-failed-1",
+            status: "FAILED",
+            type: "article",
+            topic: "Forecasting",
+            level: "advanced",
+            userJobId: "user-job-1",
+            costDiamonds: 1000,
+            wallet: {diamonds: 8400},
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
 test("GET /api/resources/generations/:requestId returns the tracked generation state", async () => {
     const restores = [
         ...createAuthPatches(),

@@ -1,0 +1,13 @@
+model KBDocument {
+  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  createdAt     DateTime        @default(now()) @db.Timestamp(0)
+  updatedAt     DateTime        @default(now()) @updatedAt @db.Timestamp(0)
+  title         String          @db.Text
+  sourceType    KBSourceType
+  sourceUrl     String?         @db.Text
+  language      String?         @default("fr") @db.Text
+  rawText       String          @db.Text
+  formattedText String?         @db.Text
+  chunks        KBChunk[]
+  tags          KBDocumentTag[]
+}

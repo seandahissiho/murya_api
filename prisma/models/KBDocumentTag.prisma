@@ -1,0 +1,13 @@
+model KBDocumentTag {
+  id         String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  createdAt  DateTime   @default(now()) @db.Timestamp(0)
+  documentId String     @db.Uuid
+  tagType    KBTagType
+  tagValue   String     @db.Text
+  confidence Float?
+  document   KBDocument @relation(fields: [documentId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+
+  @@unique([documentId, tagType, tagValue])
+  @@index([tagType, tagValue])
+  @@index([documentId, tagType])
+}

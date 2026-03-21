@@ -135,6 +135,10 @@ export const generateResource = async (req: Request, res: Response, next: NextFu
             lang,
         );
 
+        if (receipt.status === "FAILED") {
+            return res.status(503).json(receipt);
+        }
+
         return sendResponse(res, 202, receipt);
     } catch (err) {
         return sendHandledError(res, err, "generateResource error:");

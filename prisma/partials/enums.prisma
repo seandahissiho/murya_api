@@ -202,6 +202,40 @@ enum LearningResourceSource {
   EXTERNAL_LINK // lien externe (YouTube, podcast hébergé ailleurs, etc.)
 }
 
+enum ResourceGenerationStatus {
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum KBSourceType {
+  ARTICLE
+  VIDEO
+  PODCAST
+  PDF
+  COURSE
+  MURYA_GENERATED
+  OTHER
+}
+
+enum KBTagType {
+  JOB
+  COMPETENCY
+  COMPETENCY_FAMILY
+  COMPETENCY_SUBFAMILY
+  TOPIC
+  LEVEL
+  FORMAT
+}
+
+enum PositioningDifficulty {
+  EASY
+  MEDIUM
+  DIFFICULT
+  EXPERT
+}
+
 enum ModuleStatus {
   ACTIVE
   INACTIVE

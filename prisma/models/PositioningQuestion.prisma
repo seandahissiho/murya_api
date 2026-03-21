@@ -1,0 +1,18 @@
+model PositioningQuestion {
+  id                 String                @id
+  createdAt          DateTime              @default(now()) @db.Timestamp(0)
+  updatedAt          DateTime              @default(now()) @updatedAt @db.Timestamp(0)
+  jobSlug            String                @db.Text
+  jobTitle           String                @db.Text
+  competencySlug     String                @db.Text
+  difficulty         PositioningDifficulty
+  text               String                @db.Text
+  timeLimitInSeconds Int
+  points             Int
+  mediaUrl           String?               @db.Text
+  metadata           Json?
+  responses          PositioningResponse[]
+
+  @@index([jobSlug])
+  @@index([competencySlug])
+}

@@ -1,0 +1,13 @@
+model KBChunk {
+  id         String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  createdAt  DateTime     @default(now()) @db.Timestamp(0)
+  documentId String       @db.Uuid
+  indexInDoc Int
+  text       String       @db.Text
+  embedding  Json?
+  document   KBDocument   @relation(fields: [documentId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+  tags       KBChunkTag[]
+
+  @@unique([documentId, indexInDoc])
+  @@index([documentId])
+}

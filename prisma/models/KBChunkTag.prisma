@@ -1,0 +1,13 @@
+model KBChunkTag {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  createdAt  DateTime  @default(now()) @db.Timestamp(0)
+  chunkId    String    @db.Uuid
+  tagType    KBTagType
+  tagValue   String    @db.Text
+  confidence Float?
+  chunk      KBChunk   @relation(fields: [chunkId], references: [id], onUpdate: Cascade, onDelete: Cascade)
+
+  @@unique([chunkId, tagType, tagValue])
+  @@index([tagType, tagValue])
+  @@index([chunkId, tagType])
+}
