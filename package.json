@@ -4,6 +4,7 @@
   "main": "index.js",
   "scripts": {
     "build": "prisma generate  && tsc",
+    "seed:compiled": "node dist/prisma/seed.js",
     "start": "node dist/src/index.js",
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
     "lint": "eslint \"src/**/*.ts\"",
@@ -73,6 +74,6 @@
     "typescript": "^5.9.3"
   },
   "prisma": {
-    "seed": "ts-node prisma/seed.ts"
+    "seed": "npm run seed:compiled"
   }
 }

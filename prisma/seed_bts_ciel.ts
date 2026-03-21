@@ -1,13 +1,30 @@
 /* eslint-disable no-console */
 import { Prisma, PrismaClient, CompetencyType, Level, JobProgressionLevel, QuizQuestionType, QuizType } from '@prisma/client';
+import fs from 'node:fs';
 import path from 'node:path';
 import xlsx from 'xlsx';
 
 const prisma = new PrismaClient();
 
 const JOB_FAMILY_NAME = 'BTS Ciel';
-const EDLAB_DIR = path.resolve(__dirname, '..', 'edlab');
 const SHOULD_RESET = process.argv.includes('--reset');
+
+function resolveAssetPath(...segments: string[]): string {
+    const candidates = [
+        path.resolve(__dirname, '..', ...segments),
+        path.resolve(__dirname, '..', '..', ...segments),
+    ];
+
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) {
+            return candidate;
+        }
+    }
+
+    return candidates[0];
+}
+
+const EDLAB_DIR = resolveAssetPath('edlab');
 
 type SkillRow = {
     jobTitle: string;

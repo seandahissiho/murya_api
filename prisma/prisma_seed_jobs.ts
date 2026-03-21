@@ -2,6 +2,15 @@ import { PrismaClient } from '@prisma/client'
 
 const prisma = new PrismaClient()
 
+function slugify(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase()
+}
+
 // -----------------------------
 // Seed des JobFamilies + Jobs
 // -----------------------------
@@ -188,7 +197,12 @@ async function main() {
   // Création des familles (upsert par name pour idempotence si unique existe)
   const familyMap = new Map<FamilyName, string>()
   for (const f of jobFamilies) {
-    const created = await prisma.jobFamily.create({ data: { name: f.name } })
+    const created = await prisma.jobFamily.create({
+      data: {
+        name: f.name,
+        slug: slugify(f.name),
+      },
+    })
     familyMap.set(f.name, created.id)
   }
 
@@ -196,6 +210,7 @@ async function main() {
   // createMany est plus rapide mais ne remonte pas les ids créés → on construit les objets puis on insère en batch
   const jobRows = jobs.map((j) => ({
     title: j.title,
+    slug: slugify(j.title),
     description: j.description,
     jobFamilyId: familyMap.get(j.family)!,
   }))

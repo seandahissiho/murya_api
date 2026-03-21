@@ -1,8 +1,16 @@
 import {ensureQdrantCollection} from "../../config/qdrant";
 
 export const initKbCollections = async () => {
-    const ready = await ensureQdrantCollection();
-    if (!ready) {
-        throw new Error("Qdrant is required for KB features but could not be initialized.");
+    try {
+        const ready = await ensureQdrantCollection();
+        if (!ready) {
+            console.warn("[kb] Qdrant indisponible au démarrage, les fonctionnalités KB resteront en mode dégradé.");
+            return false;
+        }
+
+        return true;
+    } catch (error) {
+        console.warn("[kb] Impossible d'initialiser Qdrant au démarrage, poursuite en mode dégradé.", error);
+        return false;
     }
 };

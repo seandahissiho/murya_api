@@ -1410,12 +1410,27 @@ const ARTICLE_CONTENT_FILES = [
 
 function loadArticleContents(): string[] {
     return ARTICLE_CONTENT_FILES.map((relativePath) => {
-        const fullPath = path.resolve(__dirname, `../${relativePath}`);
+        const fullPath = resolveSeedPath(relativePath);
         if (!fs.existsSync(fullPath)) {
             throw new Error(`Missing article content file: ${relativePath}`);
         }
         return fs.readFileSync(fullPath, 'utf8');
     });
+}
+
+function resolveSeedPath(relativePath: string): string {
+    const candidates = [
+        path.resolve(__dirname, `../${relativePath}`),
+        path.resolve(__dirname, `../../${relativePath}`),
+    ];
+
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) {
+            return candidate;
+        }
+    }
+
+    return candidates[0];
 }
 
 async function seedLearningResourcesFromFile(filePath: string) {
@@ -1627,7 +1642,7 @@ async function main() {
 
     await seedBtsCiel();
     await seedBtsCielUsers();
-    const learningResourcesPath = path.resolve(__dirname, '../uploads/Untitled-1.json');
+    const learningResourcesPath = resolveSeedPath('uploads/Untitled-1.json');
     await seedLearningResourcesFromFile(learningResourcesPath);
 
     console.log('\nSeed completed ✅');
