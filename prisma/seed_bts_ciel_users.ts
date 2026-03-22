@@ -42,6 +42,9 @@ const randomInt = (min: number, max: number) =>
 
 const pickOne = <T>(items: T[]): T => items[Math.floor(Math.random() * items.length)];
 
+const parseBooleanEnv = (value: string | undefined) =>
+    ["1", "true", "yes", "y", "on"].includes((value ?? "").toLowerCase());
+
 const shuffle = <T>(items: T[]) => {
     const cloned = [...items];
     for (let i = cloned.length - 1; i > 0; i -= 1) {
@@ -308,11 +311,13 @@ export async function seedBtsCielUsers() {
         throw new Error('Metier introuvable pour operateur-cybersecurite.');
     }
 
-    const canGenerateDaily = Boolean(
-        process.env.QUIZ_GENERATION_URL
-        || process.env.QUIZ_AGENT_URL
-        || getRedisClient(),
-    );
+    const canGenerateDaily =
+        parseBooleanEnv(process.env.SEED_ENABLE_DAILY_QUIZZES)
+        && Boolean(
+            process.env.QUIZ_GENERATION_URL
+            || process.env.QUIZ_AGENT_URL
+            || getRedisClient(),
+        );
 
     for (const userSeed of USERS) {
         const user = await ensureSeedUser(
