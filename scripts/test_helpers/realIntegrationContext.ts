@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import http from "node:http";
 import type {Express} from "express";
 import {startHttpHarness, type HttpHarness} from "./httpHarness";
 import {type CatalogFixture, WorkflowFixtureManager} from "./workflowFixtures";
@@ -12,16 +11,10 @@ export type AuthSession = {
     userId: string;
 };
 
-type DailyQuizTemplate = {
-    namespace: string;
-    competencySlug: string;
-};
-
 type CreateRealIntegrationContextOptions = {
     namespace?: string;
     createCatalog?: boolean;
     createPositioningQuests?: boolean;
-    withQuizGenerator?: boolean;
 };
 
 export type RealIntegrationContext = {
@@ -32,7 +25,6 @@ export type RealIntegrationContext = {
     catalog: CatalogFixture | null;
     languageCode: string | null;
     reconnectPrisma: () => Promise<void>;
-    setDailyTemplate: (template: DailyQuizTemplate | null) => void;
     close: () => Promise<void>;
 };
 
@@ -54,90 +46,9 @@ const withRetry = async <T>(label: string, fn: () => Promise<T>, attempts = 3): 
     throw lastError;
 };
 
-const closeServer = async (server?: http.Server | null) => {
-    if (!server) {
-        return;
-    }
-
-    await new Promise<void>((resolve, reject) => {
-        server.close((err) => {
-            if (err) reject(err);
-            else resolve();
-        });
-    });
-};
-
-const startQuizGeneratorStub = async (
-    getDailyTemplate: () => DailyQuizTemplate | null,
-) => {
-    const generatorServer = http.createServer(async (req, res) => {
-        if (req.method !== "POST" || req.url !== "/generate-quiz") {
-            res.statusCode = 404;
-            res.end();
-            return;
-        }
-
-        const template = getDailyTemplate();
-        if (!template) {
-            res.statusCode = 500;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({error: "Daily quiz template not configured"}));
-            return;
-        }
-
-        const responseBody = {
-            quiz: {
-                title: `${template.namespace} Daily quiz`,
-                description: `${template.namespace} Daily quiz`,
-                level: "EASY",
-                questions: [
-                    {
-                        text: `${template.namespace} Daily question`,
-                        competencySlug: template.competencySlug,
-                        type: "single_choice",
-                        difficulty: "EASY",
-                        timeLimitInSeconds: 30,
-                        points: 1,
-                        responses: [
-                            {
-                                text: `${template.namespace} Daily correct`,
-                                isCorrect: true,
-                            },
-                            {
-                                text: `${template.namespace} Daily wrong`,
-                                isCorrect: false,
-                            },
-                        ],
-                    },
-                ],
-            },
-        };
-
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify(responseBody));
-    });
-
-    await new Promise<void>((resolve) => {
-        generatorServer.listen(0, "127.0.0.1", () => resolve());
-    });
-
-    const address = generatorServer.address();
-    if (!address || typeof address === "string") {
-        throw new Error("Unable to determine quiz generator stub address");
-    }
-
-    process.env.QUIZ_GENERATION_URL = `http://127.0.0.1:${address.port}`;
-    return generatorServer;
-};
-
 export const createRealIntegrationContext = async (
     options: CreateRealIntegrationContextOptions = {},
 ): Promise<RealIntegrationContext> => {
-    let currentDailyTemplate: DailyQuizTemplate | null = null;
-    const generatorServer = options.withQuizGenerator
-        ? await startQuizGeneratorStub(() => currentDailyTemplate)
-        : null;
-
     const app = require("../../src/index").default as Express;
     const prisma = require("../../src/config/db").prisma as typeof import("../../src/config/db").prisma;
 
@@ -178,14 +89,10 @@ export const createRealIntegrationContext = async (
         catalog,
         languageCode: language?.code ?? null,
         reconnectPrisma,
-        setDailyTemplate(template) {
-            currentDailyTemplate = template;
-        },
         async close() {
             await reconnectPrisma();
             await withRetry("workflow-cleanup", () => fixtures.cleanup());
             await harness.close();
-            await closeServer(generatorServer);
             await prisma.$disconnect();
         },
     };

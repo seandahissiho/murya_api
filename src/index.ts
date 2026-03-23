@@ -10,8 +10,6 @@ import {initRedis} from "./config/redis";
 import {initKbCollections} from "./mci/kb/initCollections";
 import {startMciWorker} from "./mci/workers/mci.worker";
 import {realtimeBus} from "./realtime/realtimeBus";
-import {startQuizGenerationWorker} from "./services/quiz_generation.worker";
-import {startArticleGenerationWorker} from "./services/article_generation.worker";
 import {startAuditLogWorker} from "./services/audit_log.worker";
 import {auditLogMiddleware} from "./middlewares/auditLog";
 
@@ -61,8 +59,6 @@ const bootstrapRuntime = async () => {
     }
 
     if (runWorkers && redisClient) {
-        startQuizGenerationWorker();
-        startArticleGenerationWorker();
         startAuditLogWorker();
         startMciWorker();
     }

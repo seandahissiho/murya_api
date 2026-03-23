@@ -1,6 +1,7 @@
 // Middleware to check validation results
 import {validationResult} from "express-validator";
 import {NextFunction, Request, Response} from "express";
+import {timingSafeEqual} from "node:crypto";
 import jwt from "jsonwebtoken";
 import {prisma} from "../config/db";
 import {permissions_action, permissions_entity} from "@prisma/client";
@@ -17,6 +18,26 @@ type JwtActorPayload = {
 const buildActorPermissions = (
     permissions: Array<{ entity: permissions_entity; action: permissions_action }>,
 ) => permissions.map(({entity, action}) => ({entity, action}));
+
+const INTERNAL_API_KEY_HEADER = "x-api-key";
+
+const hasValidInternalApiKey = (req: Request): boolean => {
+    const configuredApiKey = process.env.MURYA_API_KEY?.trim();
+    const providedApiKey = req.header(INTERNAL_API_KEY_HEADER)?.trim();
+
+    if (!configuredApiKey || !providedApiKey) {
+        return false;
+    }
+
+    const configuredBuffer = Buffer.from(configuredApiKey);
+    const providedBuffer = Buffer.from(providedApiKey);
+
+    if (configuredBuffer.length !== providedBuffer.length) {
+        return false;
+    }
+
+    return timingSafeEqual(configuredBuffer, providedBuffer);
+};
 
 export const assertSelfOrAdmin = (req: Request, targetUserId: string) => {
     const actor = req.user;
@@ -207,6 +228,33 @@ export const requireAdmin = async (req: Request, res: Response, next: NextFuncti
             code: MURYA_ERROR.INTERNAL_ERROR,
         });
     }
+};
+
+export const requireAdminOrInternalApiKey = async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+) => {
+    if (hasValidInternalApiKey(req)) {
+        return next();
+    }
+
+    return authenticateToken(req, res, async () => {
+        const actor = req.user;
+        if (!actor?.userId) {
+            return sendResponse(res, 401, {
+                code: MURYA_ERROR.AUTH_REQUIRED,
+            });
+        }
+
+        if (!actor.isAdmin) {
+            return sendResponse(res, 403, {
+                code: MURYA_ERROR.FORBIDDEN,
+            });
+        }
+
+        return next();
+    });
 };
 
 const checkValidationResult = (req: Request, res: Response, next: NextFunction) => {

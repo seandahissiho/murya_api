@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import http from "node:http";
 import {after, before, test} from "node:test";
 import type {Express} from "express";
 import {MURYA_ERROR} from "../src/constants/errorCodes";
+import {litellmClient} from "../src/mci/llm/litellm-adapter";
+import {quizOutputSchema} from "../src/mci/schemas/quiz.schema";
 import {startHttpHarness, type HttpHarness, type JsonRequestResult} from "./test_helpers/httpHarness";
 import {type CatalogFixture, WorkflowFixtureManager} from "./test_helpers/workflowFixtures";
 
@@ -18,21 +19,15 @@ type AuthSession = {
     userId: string;
 };
 
-type DailyQuizTemplate = {
-    namespace: string;
-    competencySlug: string;
-};
-
 let app: Express;
 let harness: HttpHarness;
 let prisma: typeof import("../src/config/db").prisma;
 let fixtures: WorkflowFixtureManager;
 let catalog: CatalogFixture;
-let generatorServer: http.Server;
-let generatorUrl = "";
-let currentDailyTemplate: DailyQuizTemplate | null = null;
 let jobUser: AuthSession;
 let familyUser: AuthSession;
+type RestoreFn = () => void;
+let restores: RestoreFn[] = [];
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -67,88 +62,73 @@ const jsonHeaders = (token?: string, extra?: Record<string, string>) => ({
     ...(extra ?? {}),
 });
 
-const parseJsonBody = (body: string) => {
-    if (!body) {
-        return null;
-    }
-    return JSON.parse(body);
+const patch = (target: object, key: PropertyKey, value: unknown): RestoreFn => {
+    const store = target as Record<PropertyKey, unknown>;
+    const original = store[key];
+    store[key] = value;
+    return () => {
+        store[key] = original;
+    };
 };
 
-const closeServer = async (server?: http.Server | null) => {
-    if (!server) {
-        return;
+const restoreAll = (items: RestoreFn[]) => {
+    for (const restore of items.reverse()) {
+        restore();
     }
-    await new Promise<void>((resolve, reject) => {
-        server.close((err) => {
-            if (err) reject(err);
-            else resolve();
-        });
-    });
 };
 
-const startQuizGeneratorStub = async () => {
-    generatorServer = http.createServer(async (req, res) => {
-        if (req.method !== "POST" || req.url !== "/generate-quiz") {
-            res.statusCode = 404;
-            res.end();
-            return;
-        }
-
-        const chunks: Buffer[] = [];
-        for await (const chunk of req) {
-            chunks.push(Buffer.from(chunk));
-        }
-        parseJsonBody(Buffer.concat(chunks).toString("utf8"));
-
-        if (!currentDailyTemplate) {
-            res.statusCode = 500;
-            res.end(JSON.stringify({error: "Daily quiz template not configured"}));
-            return;
-        }
-
-        const responseBody = {
-            quiz: {
-                title: `${currentDailyTemplate.namespace} Daily quiz`,
-                description: `${currentDailyTemplate.namespace} Daily quiz`,
-                level: "EASY",
-                questions: [
-                    {
-                        text: `${currentDailyTemplate.namespace} Daily question`,
-                        competencySlug: currentDailyTemplate.competencySlug,
-                        type: "single_choice",
-                        difficulty: "EASY",
-                        timeLimitInSeconds: 30,
-                        points: 1,
-                        responses: [
-                            {
-                                text: `${currentDailyTemplate.namespace} Daily correct`,
-                                isCorrect: true,
-                            },
-                            {
-                                text: `${currentDailyTemplate.namespace} Daily wrong`,
-                                isCorrect: false,
-                            },
-                        ],
-                    },
-                ],
-            },
-        };
-
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify(responseBody));
-    });
-
-    await new Promise<void>((resolve) => {
-        generatorServer.listen(0, "127.0.0.1", () => resolve());
-    });
-
-    const address = generatorServer.address();
-    if (!address || typeof address === "string") {
-        throw new Error("Unable to determine generator server address");
+const extractDailyPromptPayload = (messages: Array<{role: string; content: string}>) => {
+    const userMessage = messages.find((message) => message.role === "user")?.content ?? "";
+    const match = userMessage.match(/PROMPT_CONTEXT_JSON_START\n([\s\S]*?)\nPROMPT_CONTEXT_JSON_END/);
+    if (!match) {
+        throw new Error("Daily quiz prompt payload not found");
     }
 
-    generatorUrl = `http://127.0.0.1:${address.port}`;
-    process.env.QUIZ_GENERATION_URL = `${generatorUrl}`;
+    return JSON.parse(match[1]) as {
+        quizScope: {title: string};
+        languageCode: string;
+        targets: Array<{
+            competencySlug: string;
+            competencyName: string;
+            recommendedDifficulty?: string;
+        }>;
+    };
+};
+
+const buildDailyQuizFromPrompt = (messages: Array<{role: string; content: string}>) => {
+    const payload = extractDailyPromptPayload(messages);
+
+    return {
+        title: `${payload.quizScope.title} Daily quiz`,
+        description: `${payload.languageCode} adaptive daily quiz`,
+        level: "MEDIUM",
+        questions: payload.targets.map((target, index) => ({
+            text: `${target.competencyName} question ${index + 1}`,
+            competencySlug: target.competencySlug,
+            type: "single_choice",
+            difficulty: target.recommendedDifficulty ?? "MEDIUM",
+            timeLimitInSeconds: 30,
+            points: 1,
+            responses: [
+                {
+                    text: `${target.competencyName} correct ${index + 1}`,
+                    isCorrect: true,
+                },
+                {
+                    text: `${target.competencyName} wrong A ${index + 1}`,
+                    isCorrect: false,
+                },
+                {
+                    text: `${target.competencyName} wrong B ${index + 1}`,
+                    isCorrect: false,
+                },
+                {
+                    text: `${target.competencyName} wrong C ${index + 1}`,
+                    isCorrect: false,
+                },
+            ],
+        })),
+    };
 };
 
 const registerAndSignin = async (label: string): Promise<AuthSession> => {
@@ -303,7 +283,20 @@ const findOwnLeaderboardRow = (response: JsonRequestResult, userId: string) => {
 };
 
 before(async () => {
-    await startQuizGeneratorStub();
+    restores = [
+        patch(litellmClient, "chatStructured", async (messages: Array<{role: string; content: string}>, schema: unknown) => {
+            if (schema === quizOutputSchema) {
+                return buildDailyQuizFromPrompt(messages);
+            }
+
+            return {
+                title: "Guide de progression",
+                description: "Synthese de progression",
+                markdown: "# Progression\n\nContenu de test.",
+                estimatedDurationSeconds: 240,
+            };
+        }),
+    ];
 
     app = require("../src/index").default as Express;
     prisma = require("../src/config/db").prisma as typeof import("../src/config/db").prisma;
@@ -318,10 +311,10 @@ before(async () => {
 });
 
 after(async () => {
+    restoreAll(restores);
     await reconnectPrisma();
     await withRetry("workflow-cleanup", () => fixtures.cleanup());
     await harness.close();
-    await closeServer(generatorServer);
     await prisma.$disconnect();
 });
 
@@ -452,10 +445,6 @@ test("Murya backend workflow integration flows", async (t) => {
 
             const answers = buildQuizAnswers(quizResponse.body.data);
             if (index === 4) {
-                currentDailyTemplate = {
-                    namespace: fixtures.namespace,
-                    competencySlug: catalog.competency.slug,
-                };
                 fifthPositioningQuiz = {
                     quizId: quizResponse.body.data.id,
                     answers,

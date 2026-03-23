@@ -7,7 +7,6 @@ import {
     saveQuizAnswersAndComplete,
     setCurrentUserJobFamily,
 } from '../src/services/user_jobs.services';
-import {getRedisClient} from '../src/config/redis';
 
 const JOB_FAMILY_NAME = 'BTS Ciel';
 const TIMEZONE = 'Europe/Paris';
@@ -311,13 +310,7 @@ export async function seedBtsCielUsers() {
         throw new Error('Metier introuvable pour operateur-cybersecurite.');
     }
 
-    const canGenerateDaily =
-        parseBooleanEnv(process.env.SEED_ENABLE_DAILY_QUIZZES)
-        && Boolean(
-            process.env.QUIZ_GENERATION_URL
-            || process.env.QUIZ_AGENT_URL
-            || getRedisClient(),
-        );
+    const canGenerateDaily = parseBooleanEnv(process.env.SEED_ENABLE_DAILY_QUIZZES);
 
     for (const userSeed of USERS) {
         const user = await ensureSeedUser(

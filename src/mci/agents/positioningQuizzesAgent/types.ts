@@ -1,67 +1,141 @@
-// src/agents/positioning/types.ts
 import { Difficulty } from "./difficulty";
 
-export interface BackendCompetency {
-    slug: string;           // snake_case
+export type PositioningGenerationScope =
+    | { kind: "JOB"; slug: string }
+    | { kind: "JOB_FAMILY"; slug: string };
+
+export interface PositioningScopeFamilyRef {
+    id: string;
+    slug: string;
+    name: string;
+}
+
+export interface PositioningScopeJobRef {
+    id: string;
+    slug: string;
+    title: string;
+    description: string;
+}
+
+export interface PositioningScopeCompetency {
+    slug: string;
     name: string;
     description: string;
     acquisitionLevel?: string | null;
+    sourceJobSlugs: string[];
+    sourceFamilySlugs: string[];
+    importanceScore: {
+        jobCount: number;
+        familyCount: number;
+        acquisitionWeight: number;
+    };
 }
 
-export interface JobWithCompetencies {
-    jobTitle: string;
+export interface JobPositioningFamily {
+    id: string;
     slug: string;
-    jobDescription: string;
-    competencies: BackendCompetency[];
+    name: string;
+    competencies: PositioningScopeCompetency[];
 }
 
-// Étape 1 : question sans réponses (générée par LLM)
+interface LoadedPositioningScopeBase {
+    kind: PositioningGenerationScope["kind"];
+    slug: string;
+    title: string;
+    description: string;
+}
+
+export interface LoadedJobPositioningScope extends LoadedPositioningScopeBase {
+    kind: "JOB";
+    jobId: string;
+    families: JobPositioningFamily[];
+    competencies: PositioningScopeCompetency[];
+}
+
+export interface LoadedJobFamilyPositioningScope extends LoadedPositioningScopeBase {
+    kind: "JOB_FAMILY";
+    jobFamilyId: string;
+    jobs: PositioningScopeJobRef[];
+    competencies: PositioningScopeCompetency[];
+}
+
+export type LoadedPositioningScope =
+    | LoadedJobPositioningScope
+    | LoadedJobFamilyPositioningScope;
+
 export interface QuestionCore {
-    id: string;             // q_0001, q_0002, ...
-    text: string;           // la question
-    competencySlug: string; // snake_case
-    difficulty: Difficulty; // EASY|MEDIUM|DIFFICULT|EXPERT
+    id: string;
+    text: string;
+    competencySlug: string;
+    difficulty: Difficulty;
     timeLimitInSeconds: number;
 }
 
-// Étape 2 : réponses
 export interface ResponseCore {
     text: string;
     isCorrect: boolean;
-    metadata: any | null;
+    metadata: unknown | null;
 }
 
-// Étape 3 : question complète pour la QuestionBank
-export interface QuestionWithResponses {
-    id: string;
-    text: string;
-    timeLimitInSeconds: number;
+export interface QuestionWithResponses extends QuestionCore {
     points: number;
     mediaUrl: string | null;
-    metadata: any | null;
-    competencySlug: string;
-    competencyLevel?: string | null;
-    difficulty: Difficulty;
+    metadata: unknown | null;
     responses: ResponseCore[];
 }
 
-// Étape 3 : QuestionBank finale
-export interface QuestionBankJson {
-    jobTitle: string;
-    slug: string;
+export interface CompetencyQuestionSet {
+    competency: PositioningScopeCompetency;
     questions: QuestionWithResponses[];
 }
 
-// Étape 4 : quiz de positionnement final
+export interface PositioningQuestionBank {
+    scope: PositioningGenerationScope;
+    title: string;
+    slug: string;
+    competencies: CompetencyQuestionSet[];
+}
+
 export interface BuiltQuizWithQuestions {
-    index: number;              // 1..5
+    index: number;
     title: string;
     description: string;
     questions: QuestionWithResponses[];
 }
 
 export interface PositioningQuizzesResult {
-    jobTitle: string;
+    scope: PositioningGenerationScope;
+    title: string;
     slug: string;
     quizzes: BuiltQuizWithQuestions[];
+}
+
+export interface PositioningQuizImportResponseDto extends ResponseCore {
+    index: number;
+}
+
+export interface PositioningQuizImportQuestionDto {
+    index: number;
+    id?: string;
+    text: string;
+    competencySlug: string;
+    difficulty: Difficulty;
+    timeLimitInSeconds: number;
+    points: number;
+    mediaUrl: string | null;
+    metadata: unknown | null;
+    responses: PositioningQuizImportResponseDto[];
+}
+
+export interface PositioningQuizImportDto {
+    index: number;
+    title: string;
+    description: string;
+    questions: PositioningQuizImportQuestionDto[];
+}
+
+export interface PositioningQuizImportPayloadDto {
+    title: string;
+    slug: string;
+    quizzes: PositioningQuizImportDto[];
 }

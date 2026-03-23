@@ -2,17 +2,6 @@ import {createClient} from 'redis';
 
 type RedisClient = ReturnType<typeof createClient>;
 
-export type QuizGenerationJob = {
-    userId: string;
-    jobId?: string | null;
-    userJobId: string;
-};
-
-export type ArticleGenerationJob = {
-    userId: string;
-    userJobId: string;
-};
-
 export type AuditLogJob = {
     data: Record<string, unknown>;
 };
@@ -46,8 +35,6 @@ export type RedisRealtimeEvent = {
     payload: Record<string, unknown>;
 };
 
-const QUIZ_GENERATION_QUEUE = 'queue:quiz_generation';
-const ARTICLE_GENERATION_QUEUE = 'queue:article_generation';
 const AUDIT_LOG_QUEUE = 'queue:audit_log';
 const MCI_GENERATION_QUEUE = 'queue:mci_generation';
 const MCI_COMPLETED_CHANNEL = 'mci:completed';
@@ -124,26 +111,6 @@ const popJsonFromQueue = async <T>(queueName: string, timeoutSeconds = 5): Promi
     }
 };
 
-export const enqueueQuizGenerationJob = async (job: QuizGenerationJob): Promise<boolean> => {
-    if (!client) return false;
-    await client.lPush(QUIZ_GENERATION_QUEUE, JSON.stringify(job));
-    return true;
-};
-
-export const popQuizGenerationJob = async (timeoutSeconds = 5): Promise<QuizGenerationJob | null> => {
-    return popJsonFromQueue<QuizGenerationJob>(QUIZ_GENERATION_QUEUE, timeoutSeconds);
-};
-
-export const enqueueArticleGenerationJob = async (job: ArticleGenerationJob): Promise<boolean> => {
-    if (!client) return false;
-    await client.lPush(ARTICLE_GENERATION_QUEUE, JSON.stringify(job));
-    return true;
-};
-
-export const popArticleGenerationJob = async (timeoutSeconds = 5): Promise<ArticleGenerationJob | null> => {
-    return popJsonFromQueue<ArticleGenerationJob>(ARTICLE_GENERATION_QUEUE, timeoutSeconds);
-};
-
 export const enqueueAuditLogJob = async (job: AuditLogJob): Promise<boolean> => {
     if (!client) return false;
     await client.lPush(AUDIT_LOG_QUEUE, JSON.stringify(job));
@@ -162,6 +129,14 @@ export const enqueueMciJob = async (job: MciJob): Promise<boolean> => {
 
 export const popMciJob = async (timeoutSeconds = 5): Promise<MciJob | null> => {
     return popJsonFromQueue<MciJob>(MCI_GENERATION_QUEUE, timeoutSeconds);
+};
+
+export const clearMciGenerationQueue = async () => {
+    if (!client) {
+        return;
+    }
+
+    await client.del(MCI_GENERATION_QUEUE);
 };
 
 export const publishRedisRealtimeEvent = async (event: RedisRealtimeEvent): Promise<boolean> => {
@@ -200,4 +175,32 @@ export const subscribeToRedisRealtimeEvents = async (
     });
 
     return activeSubscriber;
+};
+
+const disconnectClient = async (redisClient: RedisClient | null) => {
+    if (!redisClient) {
+        return;
+    }
+
+    try {
+        await redisClient.disconnect();
+    } catch (error) {
+        console.warn("Redis disconnect failed", error);
+    }
+};
+
+export const shutdownRedis = async () => {
+    const blocking = Array.from(blockingClients.values());
+    blockingClients.clear();
+
+    const currentClient = client;
+    const currentSubscriber = subscriber;
+    client = null;
+    subscriber = null;
+
+    await Promise.all([
+        disconnectClient(currentClient),
+        disconnectClient(currentSubscriber),
+        ...blocking.map((blockingClient) => disconnectClient(blockingClient)),
+    ]);
 };

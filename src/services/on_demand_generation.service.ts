@@ -482,7 +482,44 @@ const normalizeVideoOutput = (output: VideoOutput, fallbackLang: string): VideoO
     };
 };
 
-const generatePodcastAudio = async ({
+const resolveMediaGenerationConcurrency = () => {
+    const parsed = Number.parseInt(process.env.MCI_MEDIA_SEGMENT_CONCURRENCY ?? "3", 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+        return 3;
+    }
+    return Math.min(parsed, 6);
+};
+
+const mapWithConcurrency = async <T, R>(
+    items: T[],
+    concurrency: number,
+    mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> => {
+    if (items.length === 0) {
+        return [];
+    }
+
+    const resolvedConcurrency = Math.max(1, Math.min(concurrency, items.length));
+    const results = new Array<R>(items.length);
+    let nextIndex = 0;
+
+    await Promise.all(Array.from({length: resolvedConcurrency}, async () => {
+        while (true) {
+            const currentIndex = nextIndex;
+            nextIndex += 1;
+
+            if (currentIndex >= items.length) {
+                return;
+            }
+
+            results[currentIndex] = await mapper(items[currentIndex], currentIndex);
+        }
+    }));
+
+    return results;
+};
+
+export const generatePodcastAudio = async ({
     request,
     output,
     tempDir,
@@ -491,26 +528,43 @@ const generatePodcastAudio = async ({
     output: PodcastOutput;
     tempDir: string;
 }) => {
-    const audioPartPaths: string[] = [];
-    const voiceIds: string[] = [];
+    const segmentArtifacts = await mapWithConcurrency(
+        output.segments,
+        resolveMediaGenerationConcurrency(),
+        async (segment) => {
+            const speech = await synthesizeSpeechWithElevenLabsEu({
+                text: segment.text,
+                languageCode: output.languageCode,
+                voiceHint: segment.voiceHint,
+            });
+            const segmentPath = path.join(tempDir, `segment-${String(segment.index).padStart(2, "0")}.mp3`);
+            const pausePath = (segment.pauseMs ?? 0) > 0
+                ? path.join(tempDir, `pause-${String(segment.index).padStart(2, "0")}.mp3`)
+                : null;
 
-    for (const segment of output.segments) {
-        const speech = await synthesizeSpeechWithElevenLabsEu({
-            text: segment.text,
-            languageCode: output.languageCode,
-            voiceHint: segment.voiceHint,
-        });
-        const segmentPath = path.join(tempDir, `segment-${String(segment.index).padStart(2, "0")}.mp3`);
-        await fs.writeFile(segmentPath, speech.audioBuffer);
-        audioPartPaths.push(segmentPath);
-        voiceIds.push(speech.voiceId);
+            await Promise.all([
+                fs.writeFile(segmentPath, speech.audioBuffer),
+                pausePath
+                    ? createSilenceMp3(pausePath, Math.max(0.05, (segment.pauseMs ?? 0) / 1000))
+                    : Promise.resolve(),
+            ]);
 
-        if ((segment.pauseMs ?? 0) > 0) {
-            const pausePath = path.join(tempDir, `pause-${String(segment.index).padStart(2, "0")}.mp3`);
-            await createSilenceMp3(pausePath, Math.max(0.05, (segment.pauseMs ?? 0) / 1000));
-            audioPartPaths.push(pausePath);
-        }
-    }
+            return {
+                index: segment.index,
+                segmentPath,
+                pausePath,
+                voiceId: speech.voiceId,
+            };
+        },
+    );
+
+    const orderedArtifacts = [...segmentArtifacts].sort((left, right) => left.index - right.index);
+    const audioPartPaths = orderedArtifacts.flatMap((artifact) =>
+        artifact.pausePath
+            ? [artifact.segmentPath, artifact.pausePath]
+            : [artifact.segmentPath],
+    );
+    const voiceIds = orderedArtifacts.map((artifact) => artifact.voiceId);
 
     const finalAudioPath = path.join(tempDir, "podcast.mp3");
     await concatAudioFiles(audioPartPaths, finalAudioPath);
@@ -530,7 +584,7 @@ const generatePodcastAudio = async ({
     };
 };
 
-const generateVideoAssets = async ({
+export const generateVideoAssets = async ({
     request,
     output,
     tempDir,
@@ -541,59 +595,74 @@ const generateVideoAssets = async ({
 }) => {
     await assertFfmpegAvailable();
 
-    const audioPartPaths: string[] = [];
-    const voiceIds: string[] = [];
-    const slideScenes: VideoSlideScene[] = [];
+    const sceneArtifacts = await mapWithConcurrency(
+        output.scenes,
+        resolveMediaGenerationConcurrency(),
+        async (scene) => {
+            const speech = await synthesizeSpeechWithElevenLabsEu({
+                text: scene.narration,
+                languageCode: output.languageCode,
+                voiceHint: null,
+            });
+            const audioPath = path.join(tempDir, `scene-audio-${String(scene.index).padStart(2, "0")}.mp3`);
+            await fs.writeFile(audioPath, speech.audioBuffer);
 
-    for (const scene of output.scenes) {
-        const speech = await synthesizeSpeechWithElevenLabsEu({
-            text: scene.narration,
-            languageCode: output.languageCode,
-            voiceHint: null,
-        });
-        const audioPath = path.join(tempDir, `scene-audio-${String(scene.index).padStart(2, "0")}.mp3`);
-        await fs.writeFile(audioPath, speech.audioBuffer);
-        audioPartPaths.push(audioPath);
-        voiceIds.push(speech.voiceId);
+            const actualDuration = await probeMediaDurationSeconds(audioPath);
+            return {
+                index: scene.index,
+                audioPath,
+                voiceId: speech.voiceId,
+                slideScene: {
+                    index: scene.index,
+                    slideTitle: scene.slideTitle,
+                    bullets: scene.bullets,
+                    visualHint: scene.visualHint,
+                    durationSeconds: Math.max(scene.durationSeconds, Number(actualDuration.toFixed(3))),
+                } satisfies VideoSlideScene,
+            };
+        },
+    );
 
-        const actualDuration = await probeMediaDurationSeconds(audioPath);
-        slideScenes.push({
-            index: scene.index,
-            slideTitle: scene.slideTitle,
-            bullets: scene.bullets,
-            visualHint: scene.visualHint,
-            durationSeconds: Math.max(scene.durationSeconds, Number(actualDuration.toFixed(3))),
-        });
-    }
+    const orderedArtifacts = [...sceneArtifacts].sort((left, right) => left.index - right.index);
+    const audioPartPaths = orderedArtifacts.map((artifact) => artifact.audioPath);
+    const voiceIds = orderedArtifacts.map((artifact) => artifact.voiceId);
+    const slideScenes = orderedArtifacts.map((artifact) => artifact.slideScene);
 
     const narrationPath = path.join(tempDir, "narration.mp3");
     const slidesPath = path.join(tempDir, "slides.mp4");
     const videoPath = path.join(tempDir, "video.mp4");
     const thumbnailPath = path.join(tempDir, "thumbnail.jpg");
 
-    await concatAudioFiles(audioPartPaths, narrationPath);
-    await renderSlidesVideo(slideScenes, slidesPath);
+    await Promise.all([
+        concatAudioFiles(audioPartPaths, narrationPath),
+        renderSlidesVideo(slideScenes, slidesPath),
+    ]);
     await muxVideoWithAudio({
         videoPath: slidesPath,
         audioPath: narrationPath,
         outputPath: videoPath,
     });
-    await extractVideoThumbnail({
-        videoPath,
-        outputPath: thumbnailPath,
-    });
+    const [rawDurationSeconds] = await Promise.all([
+        probeMediaDurationSeconds(videoPath),
+        extractVideoThumbnail({
+            videoPath,
+            outputPath: thumbnailPath,
+        }),
+    ]);
 
-    const durationSeconds = Math.round(await probeMediaDurationSeconds(videoPath));
-    const videoUpload = await uploadFileToObjectStorage({
-        key: buildStorageKey(request.id, "video.mp4"),
-        filePath: videoPath,
-        contentType: "video/mp4",
-    });
-    const thumbnailUpload = await uploadFileToObjectStorage({
-        key: buildStorageKey(request.id, "thumbnail.jpg"),
-        filePath: thumbnailPath,
-        contentType: "image/jpeg",
-    });
+    const [videoUpload, thumbnailUpload] = await Promise.all([
+        uploadFileToObjectStorage({
+            key: buildStorageKey(request.id, "video.mp4"),
+            filePath: videoPath,
+            contentType: "video/mp4",
+        }),
+        uploadFileToObjectStorage({
+            key: buildStorageKey(request.id, "thumbnail.jpg"),
+            filePath: thumbnailPath,
+            contentType: "image/jpeg",
+        }),
+    ]);
+    const durationSeconds = Math.round(rawDurationSeconds);
 
     return {
         durationSeconds,

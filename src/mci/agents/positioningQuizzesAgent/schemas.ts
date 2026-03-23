@@ -1,5 +1,3 @@
-// src/agents/positioning/questionCoreSchema.ts
-// src/agents/positioning/questionCoreSchema.ts
 import { z } from "zod";
 
 export const difficultySchema = z.enum([
@@ -23,20 +21,10 @@ export const questionCoreSchema = z.object({
         .max(60),
 });
 
-// Ancien schema "bank" (pour tous les métiers) -> tu peux le garder si besoin ailleurs
-export const questionCoreBankSchema = z.object({
-    jobTitle: z.string().min(2),
-    slug: z.string().min(2),
-    questions: z.array(questionCoreSchema),
-});
-
-export type QuestionCoreBankValidated = z.infer<typeof questionCoreBankSchema>;
-
-// NOUVEAU : schema pour "4 questions d'une seule compétence"
 export const questionsForOneCompetencySchema = z
     .object({
-        jobTitle: z.string().min(2),
-        slug: z.string().min(2),
+        scopeTitle: z.string().min(2),
+        scopeSlug: z.string().min(2),
         competency: z.object({
             slug: z
                 .string()
@@ -45,39 +33,26 @@ export const questionsForOneCompetencySchema = z
             name: z.string().min(2),
             description: z.string().min(5),
         }),
-        questions: z.array(questionCoreSchema),
+        questions: z.array(questionCoreSchema).length(4),
     })
-    .superRefine((val, ctx) => {
-        const { competency, questions } = val;
+    .superRefine((value, ctx) => {
+        const difficulties = new Set(value.questions.map((question) => question.difficulty));
 
-        // 1) EXACTEMENT 4 questions
-        if (questions.length !== 4) {
-            ctx.addIssue({
-                code: z.ZodIssueCode.custom,
-                message: `You must generate exactly 4 questions for competency "${competency.slug}".`,
-                path: ["questions"],
-            });
-        }
-
-        // 2) Chaque question doit pointer sur le bon competencySlug
-        for (const q of questions) {
-            if (q.competencySlug !== competency.slug) {
+        for (const question of value.questions) {
+            if (question.competencySlug !== value.competency.slug) {
                 ctx.addIssue({
                     code: z.ZodIssueCode.custom,
-                    message: `Question competencySlug="${q.competencySlug}" must equal competency.slug="${competency.slug}".`,
-                    path: ["questions", q.competencySlug],
+                    message: `Question competencySlug="${question.competencySlug}" must equal competency.slug="${value.competency.slug}".`,
+                    path: ["questions"],
                 });
             }
         }
 
-        // 3) Couverture des 4 niveaux de difficulté
-        const diffs = new Set(questions.map((q) => q.difficulty));
-        const required = ["EASY", "MEDIUM", "DIFFICULT", "EXPERT"] as const;
-        for (const d of required) {
-            if (!diffs.has(d)) {
+        for (const difficulty of difficultySchema.options) {
+            if (!difficulties.has(difficulty)) {
                 ctx.addIssue({
                     code: z.ZodIssueCode.custom,
-                    message: `You must generate one question for each difficulty (missing "${d}") for competency "${competency.slug}".`,
+                    message: `Missing "${difficulty}" question for competency "${value.competency.slug}".`,
                     path: ["questions"],
                 });
             }
@@ -88,55 +63,60 @@ export type QuestionsForOneCompetencyValidated = z.infer<
     typeof questionsForOneCompetencySchema
 >;
 
-// src/agents/positioning/responsesSchema.ts
 export const responseCoreSchema = z.object({
     text: z.string().min(1).max(100),
     isCorrect: z.boolean(),
-    metadata: z.any().nullable().optional(),
+    metadata: z.unknown().nullable().optional(),
 });
 
-export const responsesForQuestionSchema = z
+export const responsesForCompetencySchema = z
     .object({
-        questionId: z.string().min(1),
-        questionText: z.string().min(10),
-        difficulty: difficultySchema,
         competencySlug: z
             .string()
             .min(1)
             .regex(/^[a-z0-9_]+$/, "competencySlug must be snake_case"),
-        responses: z.array(responseCoreSchema).length(4),
+        questions: z.array(
+            z.object({
+                questionId: z.string().min(1),
+                difficulty: difficultySchema,
+                responses: z.array(responseCoreSchema).length(4),
+            }),
+        ).length(4),
     })
-    .superRefine((val, ctx) => {
-        const correctCount = val.responses.filter((r) => r.isCorrect).length;
-        if (correctCount !== 1) {
-            ctx.addIssue({
-                code: z.ZodIssueCode.custom,
-                message: `Question "${val.questionId}" must have exactly 1 correct response (found ${correctCount}).`,
-                path: ["responses"],
-            });
+    .superRefine((value, ctx) => {
+        const seenQuestionIds = new Set<string>();
+        const seenDifficulties = new Set<string>();
+
+        for (const question of value.questions) {
+            if (seenQuestionIds.has(question.questionId)) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: `Duplicate questionId "${question.questionId}" in responses batch.`,
+                    path: ["questions"],
+                });
+            }
+            seenQuestionIds.add(question.questionId);
+
+            if (seenDifficulties.has(question.difficulty)) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: `Duplicate difficulty "${question.difficulty}" in responses batch.`,
+                    path: ["questions"],
+                });
+            }
+            seenDifficulties.add(question.difficulty);
+
+            const correctCount = question.responses.filter((response) => response.isCorrect).length;
+            if (correctCount !== 1) {
+                ctx.addIssue({
+                    code: z.ZodIssueCode.custom,
+                    message: `Question "${question.questionId}" must have exactly 1 correct response.`,
+                    path: ["questions"],
+                });
+            }
         }
     });
 
-export type ResponsesForQuestionValidated = z.infer<
-    typeof responsesForQuestionSchema
->;
-
-// src/agents/positioning/quizSelectionSchema.ts
-export const singleQuizSelectionSchema = z.object({
-    jobTitle: z.string().min(2),
-    slug: z.string().min(2),
-    quizzes: z
-        .array(
-            z.object({
-                index: z.number().int().min(1).max(5),
-                title: z.string().min(3),
-                description: z.string().min(10),
-                questionIds: z.array(z.string().min(1)).length(10),
-            })
-        )
-        .length(1),
-});
-
-export type SingleQuizSelectionValidated = z.infer<
-    typeof singleQuizSelectionSchema
+export type ResponsesForCompetencyValidated = z.infer<
+    typeof responsesForCompetencySchema
 >;

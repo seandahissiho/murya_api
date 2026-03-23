@@ -8,7 +8,6 @@ La Phase 1 attend désormais :
 - Redis
 - LiteLLM sur une API OpenAI-compatible
 - Qdrant pour la recherche vectorielle KB
-- un service de génération de quiz accessible via `QUIZ_GENERATION_URL`
 
 Les variables d'environnement minimales sont documentées dans [`.env.example`](/Users/sean/WebstormProjects/murya/murya_backend/.env.example).
 

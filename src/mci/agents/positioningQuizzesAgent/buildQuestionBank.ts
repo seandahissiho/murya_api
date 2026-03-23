@@ -1,146 +1,144 @@
-// src/agents/positioning/buildQuestionBank.ts
 import { PositioningDifficulty } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
-import { getJobWithCompetencies } from "./jobRepo";
-import { generateQuestionsForJob } from "./generateQuestionsForJob";
 import {
-    JobWithCompetencies,
-    QuestionBankJson,
+    DIFFICULTY_ORDER,
+    DIFFICULTY_POINTS,
+} from "./difficulty";
+import {
+    loadPositioningScope,
+    validateLoadedPositioningScope,
+} from "./jobRepo";
+import { createKnowledgeBaseContextCache } from "./knowledgeBaseContext";
+import { generateQuestionsForSingleCompetency } from "./generateQuestionsForSingleCompetency";
+import { generateResponsesForCompetency } from "./generateResponsesForQuestion";
+import {
+    CompetencyQuestionSet,
+    LoadedPositioningScope,
+    PositioningGenerationScope,
+    PositioningQuestionBank,
     QuestionCore,
     QuestionWithResponses,
 } from "./types";
-import { DIFFICULTY_POINTS } from "./difficulty";
-import { generateResponsesForQuestion } from "./generateResponsesForQuestion";
 
-function nowIso() {
-    return new Date().toISOString();
+const MAX_GENERATION_CONCURRENCY = 3;
+const SHOULD_PERSIST_POSITIONING_BANK =
+    (process.env.PERSIST_POSITIONING_BANK ?? "false").toLowerCase() === "true";
+
+function buildQuestionId(competencyIndex: number, difficultyIndex: number): string {
+    return `q_${String(competencyIndex * DIFFICULTY_ORDER.length + difficultyIndex + 1).padStart(4, "0")}`;
 }
 
-export async function buildQuestionBankJson(
-    slug: string,
-    jobObject?: JobWithCompetencies
-): Promise<QuestionBankJson> {
-    const globalStart = Date.now();
-    console.log(
-        `[Agent2][buildQuestionBankJson][${nowIso()}] START for job "${slug}"`
+async function mapWithConcurrencyLimit<T, TResult>(
+    items: T[],
+    limit: number,
+    mapper: (item: T, index: number) => Promise<TResult>,
+): Promise<TResult[]> {
+    const results = new Array<TResult>(items.length);
+    let cursor = 0;
+
+    await Promise.all(
+        Array.from({ length: Math.min(limit, items.length) }, async () => {
+            while (true) {
+                const currentIndex = cursor;
+                cursor += 1;
+                if (currentIndex >= items.length) {
+                    return;
+                }
+
+                results[currentIndex] = await mapper(items[currentIndex], currentIndex);
+            }
+        }),
     );
 
-    // 0) Récupérer le job + compétences
-    const jobFetchStart = Date.now();
-    const job = jobObject ?? await getJobWithCompetencies(slug);
-    const jobFetchDuration = Date.now() - jobFetchStart;
+    return results;
+}
 
-    console.log(
-        `[Agent2][buildQuestionBankJson][${nowIso()}] Loaded job "${job.jobTitle}" (${job.slug}) with ${job.competencies.length} competencies in ${jobFetchDuration} ms`
-    );
+function validateQuestionSet(
+    scopeSlug: string,
+    questionSet: CompetencyQuestionSet,
+): void {
+    if (questionSet.questions.length !== 4) {
+        throw new Error(
+            `Competency "${questionSet.competency.slug}" for scope "${scopeSlug}" must have exactly 4 questions`,
+        );
+    }
 
-    // 1) Générer toutes les questions (sans réponses)
-    const questionsStart = Date.now();
-    const questionCores: QuestionCore[] = await generateQuestionsForJob(slug, job);
-    const questionsDuration = Date.now() - questionsStart;
-
-    console.log(
-        `[Agent2][buildQuestionBankJson][${nowIso()}] Generated ${questionCores.length} questions (without answers) in ${questionsDuration} ms`
-    );
-
-    // Map slug -> compétence pour donner contexte à l’agent réponses
-    const competencyBySlug = new Map(
-        job.competencies.map((c) => [c.slug, c])
-    );
-
-    const questionsWithResponses: QuestionWithResponses[] = [];
-
-    // 2) Pour chaque question, générer les réponses
-    let idx = 0;
-    const responsesGlobalStart = Date.now();
-
-    for (const q of questionCores) {
-        idx++;
-        const qStart = Date.now();
-
-        const comp: any = competencyBySlug.get(q.competencySlug);
-        if (!comp) {
-            console.error(
-                `[Agent2][buildQuestionBankJson][${nowIso()}] ERROR: No competency found for slug "${q.competencySlug}" while generating responses (questionId=${q.id})`
-            );
+    const seenDifficulties = new Set<string>();
+    for (const question of questionSet.questions) {
+        if (seenDifficulties.has(question.difficulty)) {
             throw new Error(
-                `No competency found for slug "${q.competencySlug}" while generating responses`
+                `Competency "${questionSet.competency.slug}" for scope "${scopeSlug}" contains duplicate difficulty "${question.difficulty}"`,
+            );
+        }
+        seenDifficulties.add(question.difficulty);
+
+        if (question.responses.length !== 4) {
+            throw new Error(
+                `Question "${question.id}" must contain exactly 4 responses`,
             );
         }
 
-        console.log(
-            `[Agent2][buildQuestionBankJson][${nowIso()}] [Q ${idx}/${questionCores.length}] Generating responses for question "${q.id}" (slug="${q.competencySlug}", difficulty="${q.difficulty}")`
-        );
-
-        const responses = await generateResponsesForQuestion({
-            jobTitle: job.jobTitle,
-            jobSlug: job.slug,
-            jobDescription: job.jobDescription,
-            competencyName: comp.name,
-            competencyDescription: comp.description,
-            competencySlug: comp.slug,
-            question: q,
-        });
-
-        const qDuration = Date.now() - qStart;
-        console.log(
-            `[Agent2][buildQuestionBankJson][${nowIso()}] [Q ${idx}/${questionCores.length}] Done question "${q.id}" -> ${responses.length} responses in ${qDuration} ms`
-        );
-
-        if (responses.length === 4) {
-            questionsWithResponses.push({
-                id: q.id,
-                text: q.text,
-                competencySlug: q.competencySlug,
-                competencyLevel: comp.acquisitionLevel ?? null,
-                difficulty: q.difficulty,
-                timeLimitInSeconds: q.timeLimitInSeconds, // DIFFICULTY_TIME_LIMIT[q.difficulty],
-                points: DIFFICULTY_POINTS[q.difficulty],
-                mediaUrl: null,
-                metadata: null,
-                responses,
-            });
+        const correctCount = question.responses.filter((response) => response.isCorrect).length;
+        if (correctCount !== 1) {
+            throw new Error(
+                `Question "${question.id}" must contain exactly 1 correct response`,
+            );
         }
     }
 
-    const responsesGlobalDuration = Date.now() - responsesGlobalStart;
-    console.log(
-        `[Agent2][buildQuestionBankJson][${nowIso()}] Generated responses for ${questionsWithResponses.length} questions in ${responsesGlobalDuration} ms`
-    );
-
-    // 3) QuestionBankJson finale
-    const bank: QuestionBankJson = {
-        jobTitle: job.jobTitle,
-        slug: job.slug,
-        questions: questionsWithResponses,
-    };
-
-    // Stats de répartition des difficultés
-    const diffCounts: Record<string, number> = {};
-    for (const q of bank.questions) {
-        diffCounts[q.difficulty] = (diffCounts[q.difficulty] || 0) + 1;
+    for (const difficulty of DIFFICULTY_ORDER) {
+        if (!seenDifficulties.has(difficulty)) {
+            throw new Error(
+                `Competency "${questionSet.competency.slug}" for scope "${scopeSlug}" is missing difficulty "${difficulty}"`,
+            );
+        }
     }
-
-    await persistQuestionBank(bank);
-
-    const totalDuration = Date.now() - globalStart;
-    console.log(
-        `[Agent2][buildQuestionBankJson][${nowIso()}] END for job "${job.jobTitle}" (${job.slug})`
-    );
-    console.log(
-        `[Agent2][buildQuestionBankJson][${nowIso()}] Summary: ${bank.questions.length} questions, difficulties=${JSON.stringify(
-            diffCounts
-        )}, totalDuration=${totalDuration} ms`
-    );
-
-    return bank;
 }
 
-async function persistQuestionBank(bank: QuestionBankJson) {
-    const persistStart = Date.now();
-    console.log(
-        `[Agent2][buildQuestionBankJson][${nowIso()}] Persisting question bank for job "${bank.slug}" (${bank.questions.length} questions)`
-    );
+export function validateQuestionBankInvariants(
+    bank: PositioningQuestionBank,
+    expectedCompetencySlugs: string[],
+) {
+    if (bank.competencies.length !== expectedCompetencySlugs.length) {
+        throw new Error(
+            `Question bank for scope "${bank.slug}" must contain ${expectedCompetencySlugs.length} competencies (found ${bank.competencies.length})`,
+        );
+    }
+
+    const expectedSlugSet = new Set(expectedCompetencySlugs);
+    const seenCompetencySlugs = new Set<string>();
+    const seenQuestionIds = new Set<string>();
+
+    for (const questionSet of bank.competencies) {
+        if (!expectedSlugSet.has(questionSet.competency.slug)) {
+            throw new Error(
+                `Question bank for scope "${bank.slug}" contains unexpected competency "${questionSet.competency.slug}"`,
+            );
+        }
+        if (seenCompetencySlugs.has(questionSet.competency.slug)) {
+            throw new Error(
+                `Question bank for scope "${bank.slug}" contains duplicate competency "${questionSet.competency.slug}"`,
+            );
+        }
+        seenCompetencySlugs.add(questionSet.competency.slug);
+
+        validateQuestionSet(bank.slug, questionSet);
+
+        questionSet.questions.forEach((question) => {
+            if (seenQuestionIds.has(question.id)) {
+                throw new Error(
+                    `Question bank for scope "${bank.slug}" contains duplicate question id "${question.id}"`,
+                );
+            }
+            seenQuestionIds.add(question.id);
+        });
+    }
+}
+
+async function persistQuestionBank(bank: PositioningQuestionBank): Promise<void> {
+    if (!SHOULD_PERSIST_POSITIONING_BANK || bank.scope.kind !== "JOB") {
+        return;
+    }
 
     await prisma.$transaction(async (tx) => {
         await tx.positioningResponse.deleteMany({
@@ -150,33 +148,169 @@ async function persistQuestionBank(bank: QuestionBankJson) {
             where: { jobSlug: bank.slug },
         });
 
-        for (const q of bank.questions) {
-            await tx.positioningQuestion.create({
-                data: {
-                    id: q.id,
-                    jobSlug: bank.slug,
-                    jobTitle: bank.jobTitle,
-                    competencySlug: q.competencySlug,
-                    difficulty: q.difficulty as PositioningDifficulty,
-                    text: q.text,
-                    timeLimitInSeconds: q.timeLimitInSeconds,
-                    points: q.points,
-                    mediaUrl: q.mediaUrl,
-                    metadata: q.metadata ?? undefined,
-                    responses: {
-                        create: q.responses.map((r) => ({
-                            text: r.text,
-                            isCorrect: r.isCorrect,
-                            metadata: r.metadata ?? undefined,
-                        })),
+        for (const questionSet of bank.competencies) {
+            for (const question of questionSet.questions) {
+                await tx.positioningQuestion.create({
+                    data: {
+                        id: question.id,
+                        jobSlug: bank.slug,
+                        jobTitle: bank.title,
+                        competencySlug: question.competencySlug,
+                        difficulty: question.difficulty as PositioningDifficulty,
+                        text: question.text,
+                        timeLimitInSeconds: question.timeLimitInSeconds,
+                        points: question.points,
+                        mediaUrl: question.mediaUrl,
+                        metadata: question.metadata ?? undefined,
+                        responses: {
+                            create: question.responses.map((response) => ({
+                                text: response.text,
+                                isCorrect: response.isCorrect,
+                                metadata: response.metadata ?? undefined,
+                            })),
+                        },
                     },
-                },
-            });
+                });
+            }
         }
     });
+}
 
-    const duration = Date.now() - persistStart;
-    console.log(
-        `[Agent2][buildQuestionBankJson][${nowIso()}] Persisted question bank for "${bank.slug}" in ${duration} ms`
+function buildQuestionCores(input: {
+    competencyIndex: number;
+    competencySlug: string;
+    generatedQuestions: Awaited<ReturnType<typeof generateQuestionsForSingleCompetency>>;
+}): QuestionCore[] {
+    const { competencyIndex, competencySlug, generatedQuestions } = input;
+    const byDifficulty = new Map(
+        generatedQuestions.map((question) => [question.difficulty, question]),
     );
+
+    if (generatedQuestions.length !== 4 || byDifficulty.size !== 4) {
+        throw new Error(
+            `Competency "${competencySlug}" must return exactly 4 valid question variants`,
+        );
+    }
+
+    return DIFFICULTY_ORDER.map((difficulty, difficultyIndex) => {
+        const question = byDifficulty.get(difficulty);
+        if (!question) {
+            throw new Error(
+                `Competency "${competencySlug}" is missing generated question for difficulty "${difficulty}"`,
+            );
+        }
+
+        return {
+            id: buildQuestionId(competencyIndex, difficultyIndex),
+            text: question.text,
+            competencySlug: question.competencySlug,
+            difficulty: question.difficulty,
+            timeLimitInSeconds: question.timeLimitInSeconds,
+        };
+    });
+}
+
+function buildQuestionSet(input: {
+    competency: LoadedPositioningScope["competencies"][number];
+    questionCores: QuestionCore[];
+    responsesByQuestionId: Map<string, QuestionWithResponses["responses"]>;
+}): CompetencyQuestionSet {
+    const questions: QuestionWithResponses[] = input.questionCores.map((question) => {
+        const responses = input.responsesByQuestionId.get(question.id);
+        if (!responses) {
+            throw new Error(
+                `No response batch generated for question "${question.id}"`,
+            );
+        }
+
+        return {
+            ...question,
+            points: DIFFICULTY_POINTS[question.difficulty],
+            mediaUrl: null,
+            metadata: null,
+            responses,
+        };
+    });
+
+    return {
+        competency: input.competency,
+        questions,
+    };
+}
+
+function resolveCompetencyOrder(scope: LoadedPositioningScope) {
+    if (scope.kind === "JOB") {
+        return scope.families.flatMap((family) => family.competencies);
+    }
+
+    return scope.competencies;
+}
+
+export async function buildQuestionBank(
+    scope: PositioningGenerationScope,
+    preloadedScope?: LoadedPositioningScope,
+): Promise<PositioningQuestionBank> {
+    const loadedScope = validateLoadedPositioningScope(
+        preloadedScope ?? await loadPositioningScope(scope),
+    );
+    const orderedCompetencies = resolveCompetencyOrder(loadedScope);
+    const kbContextCache = createKnowledgeBaseContextCache();
+
+    const competencies = await mapWithConcurrencyLimit(
+        orderedCompetencies,
+        MAX_GENERATION_CONCURRENCY,
+        async (competency, competencyIndex) => {
+            const kbContext = await kbContextCache.get(loadedScope, competency);
+            const generatedQuestions = await generateQuestionsForSingleCompetency({
+                scope: loadedScope,
+                competency,
+                kbContext,
+            });
+            const questionCores = buildQuestionCores({
+                competencyIndex,
+                competencySlug: competency.slug,
+                generatedQuestions,
+            });
+            const responsesByQuestionId = await generateResponsesForCompetency({
+                scope: loadedScope,
+                competency,
+                questions: questionCores,
+                kbContext,
+            });
+
+            return buildQuestionSet({
+                competency,
+                questionCores,
+                responsesByQuestionId,
+            });
+        },
+    );
+
+    const bank: PositioningQuestionBank = {
+        scope,
+        title: loadedScope.title,
+        slug: loadedScope.slug,
+        competencies,
+    };
+
+    validateQuestionBankInvariants(
+        bank,
+        orderedCompetencies.map((competency) => competency.slug),
+    );
+
+    await persistQuestionBank(bank);
+
+    return bank;
+}
+
+export async function buildQuestionBankJson(
+    scopeOrSlug: PositioningGenerationScope | string,
+    preloadedScope?: LoadedPositioningScope,
+): Promise<PositioningQuestionBank> {
+    const scope =
+        typeof scopeOrSlug === "string"
+            ? { kind: "JOB" as const, slug: scopeOrSlug }
+            : scopeOrSlug;
+
+    return buildQuestionBank(scope, preloadedScope);
 }

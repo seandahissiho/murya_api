@@ -136,7 +136,7 @@ export const createJobWithCompetencies = async (req: Request, res: Response, nex
 export const savePositioningQuizzesForJob = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const payload = req.body;
-        if (!payload?.jobTitle) {
+        if (!payload?.title && !payload?.jobTitle) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
 
@@ -148,6 +148,27 @@ export const savePositioningQuizzesForJob = async (req: Request, res: Response, 
         return sendResponse(res, 201, {data: result});
     } catch (err) {
         console.error('savePositioningQuizzesForJob error:', err);
+        return sendResponse(res, 500, {
+            code: MURYA_ERROR.INTERNAL_ERROR,
+        });
+    }
+};
+
+export const savePositioningQuizzesForJobFamily = async (req: Request, res: Response, next: NextFunction) => {
+    try {
+        const payload = req.body;
+        if (!payload?.title && !payload?.jobTitle) {
+            return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
+        }
+
+        if (!payload?.slug && req.params.slug) {
+            payload.slug = req.params.slug;
+        }
+
+        const result = await jobService.savePositioningQuizzesForJobFamily(payload);
+        return sendResponse(res, 201, {data: result});
+    } catch (err) {
+        console.error('savePositioningQuizzesForJobFamily error:', err);
         return sendResponse(res, 500, {
             code: MURYA_ERROR.INTERNAL_ERROR,
         });

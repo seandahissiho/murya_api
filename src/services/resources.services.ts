@@ -1,6 +1,8 @@
 import {prisma} from '../config/db';
 import {trackEvent} from './quests.services';
 import {getTranslationsMap} from '../i18n/translate';
+import {MURYA_ERROR} from "../constants/errorCodes";
+import {ServiceError} from "../utils/serviceError";
 
 const resolveTranslationValue = (
     translations: Map<string, string>,
@@ -15,6 +17,9 @@ const resolveTranslationValue = (
     return fallback ?? null;
 };
 
+const buildResourceError = (message: string, status: number, code?: string) =>
+    new ServiceError(message, status, code);
+
 const resolveUserJobAccess = async (
     resource: {userJobId: string | null; jobId: string | null; jobFamilyId: string | null},
     userId: string,
@@ -25,7 +30,7 @@ const resolveUserJobAccess = async (
             select: {id: true},
         });
         if (!userJob) {
-            throw new Error('Accès refusé.');
+            throw buildResourceError('Accès refusé.', 403, MURYA_ERROR.FORBIDDEN);
         }
         return userJob.id;
     }
@@ -42,7 +47,7 @@ const resolveUserJobAccess = async (
             select: {id: true},
         });
         if (!userJob) {
-            throw new Error('Accès refusé.');
+            throw buildResourceError('Accès refusé.', 403, MURYA_ERROR.FORBIDDEN);
         }
         return userJob.id;
     }
@@ -82,11 +87,11 @@ export const collectResource = async (
     });
 
     if (!resource) {
-        throw new Error('Ressource introuvable.');
+        throw buildResourceError('Ressource introuvable.', 404, MURYA_ERROR.NOT_FOUND);
     }
 
     if (!resource.userJobId) {
-        throw new Error('Ressource non collectable.');
+        throw buildResourceError('Ressource non collectable.', 409, MURYA_ERROR.CONFLICT);
     }
 
     const userJob = await prisma.userJob.findFirst({
@@ -95,7 +100,7 @@ export const collectResource = async (
     });
 
     if (!userJob) {
-        throw new Error('Accès refusé.');
+        throw buildResourceError('Accès refusé.', 403, MURYA_ERROR.FORBIDDEN);
     }
 
     if (resource.collectedAt) {
@@ -139,7 +144,7 @@ export const openResource = async (
     });
 
     if (!resource) {
-        throw new Error('Ressource introuvable.');
+        throw buildResourceError('Ressource introuvable.', 404, MURYA_ERROR.NOT_FOUND);
     }
 
     const userJobId = await resolveUserJobAccess(
@@ -192,7 +197,7 @@ export const markResourceRead = async (
     });
 
     if (!resource) {
-        throw new Error('Ressource introuvable.');
+        throw buildResourceError('Ressource introuvable.', 404, MURYA_ERROR.NOT_FOUND);
     }
 
     const userJobId = await resolveUserJobAccess(
@@ -256,7 +261,7 @@ export const likeResource = async (
     });
 
     if (!resource) {
-        throw new Error('Ressource introuvable.');
+        throw buildResourceError('Ressource introuvable.', 404, MURYA_ERROR.NOT_FOUND);
     }
 
     const userJobId = await resolveUserJobAccess(

@@ -618,7 +618,7 @@ export interface PositioningQuizResponsePayload {
 }
 
 export interface PositioningQuizQuestionPayload {
-    id: string;
+    id?: string;
     text: string;
     competencySlug: string;
     difficulty: string;
@@ -638,7 +638,8 @@ export interface PositioningQuizPayload {
 }
 
 export interface PositioningQuizImportPayload {
-    jobTitle: string;
+    title?: string;
+    jobTitle?: string;
     slug?: string;
     quizzes: PositioningQuizPayload[];
 }
@@ -1041,68 +1042,216 @@ export const getJobDetailsByName = async (slug: string, lang: string = 'en') => 
     return await getJobDetails(job.id, lang);
 }
 
-export const savePositioningQuizzesForJob = async (payload: PositioningQuizImportPayload) => {
-    const slug = payload.slug;
+type PositioningImportScopeKind = 'JOB' | 'JOB_FAMILY';
 
-    return prisma.$transaction(async (tx) => {
-        const job = await tx.job.findUnique(
-            {where: {slug: slug}},
-        );
+type NormalizedPositioningQuizImportPayload = {
+    title: string;
+    slug: string;
+    quizzes: PositioningQuizPayload[];
+};
+
+type PositioningImportTarget = {
+    kind: PositioningImportScopeKind;
+    id: string;
+    slug: string;
+    title: string;
+    quizWhere:
+        | { jobId: string; type: QuizType }
+        | { jobFamilyId: string; type: QuizType };
+    quizData:
+        | { jobId: string; type: QuizType; isActive: boolean }
+        | { jobFamilyId: string; type: QuizType; isActive: boolean };
+    competencyWhere:
+        | { slug: { in: string[] }; jobs: { some: { id: string } } }
+        | { slug: { in: string[] }; jobs: { some: { jobFamilyId: string } } };
+};
+
+const normalizePositioningQuizImportPayload = (
+    payload: PositioningQuizImportPayload,
+): NormalizedPositioningQuizImportPayload => {
+    const title = payload.title ?? payload.jobTitle;
+    if (!title) {
+        throw new Error('Positioning quiz import payload is missing title');
+    }
+
+    if (!payload.slug) {
+        throw new Error('Positioning quiz import payload is missing slug');
+    }
+
+    if (!Array.isArray(payload.quizzes) || payload.quizzes.length === 0) {
+        throw new Error('Positioning quiz import payload must contain quizzes');
+    }
+
+    for (const quiz of payload.quizzes) {
+        if (!Number.isInteger(quiz.index)) {
+            throw new Error('Each quiz must contain an integer index');
+        }
+
+        if (!Array.isArray(quiz.questions) || quiz.questions.length === 0) {
+            throw new Error(`Quiz ${quiz.index} must contain questions`);
+        }
+
+        for (const question of quiz.questions) {
+            if (!Number.isInteger(question.index)) {
+                throw new Error(`Question "${question.text}" is missing index`);
+            }
+
+            if (!Array.isArray(question.responses) || question.responses.length !== 4) {
+                throw new Error(
+                    `Question "${question.text}" must contain exactly 4 responses`,
+                );
+            }
+
+            for (const response of question.responses) {
+                if (!Number.isInteger(response.index)) {
+                    throw new Error(
+                        `Response "${response.text}" for question "${question.text}" is missing index`,
+                    );
+                }
+            }
+        }
+    }
+
+    return {
+        title,
+        slug: payload.slug,
+        quizzes: payload.quizzes,
+    };
+};
+
+const resolvePositioningImportTarget = async (
+    tx: any,
+    kind: PositioningImportScopeKind,
+    slug: string,
+    competencySlugs: string[],
+): Promise<PositioningImportTarget> => {
+    if (kind === 'JOB') {
+        const job = await tx.job.findUnique({where: {slug}});
         if (!job) {
             throw new Error(`Job not found: ${slug}`);
         }
 
-        // set old positionning quizzes to inactive if they are linked to the job
-        await tx.quiz.updateMany({
-            where: {
+        return {
+            kind,
+            id: job.id,
+            slug: job.slug,
+            title: job.title,
+            quizWhere: {
                 jobId: job.id,
                 type: QuizType.POSITIONING,
             },
+            quizData: {
+                jobId: job.id,
+                type: QuizType.POSITIONING,
+                isActive: true,
+            },
+            competencyWhere: {
+                slug: {in: competencySlugs},
+                jobs: {some: {id: job.id}},
+            },
+        };
+    }
+
+    const jobFamily = await tx.jobFamily.findUnique({where: {slug}});
+    if (!jobFamily) {
+        throw new Error(`JobFamily not found: ${slug}`);
+    }
+
+    return {
+        kind,
+        id: jobFamily.id,
+        slug: jobFamily.slug,
+        title: jobFamily.name,
+        quizWhere: {
+            jobFamilyId: jobFamily.id,
+            type: QuizType.POSITIONING,
+        },
+        quizData: {
+            jobFamilyId: jobFamily.id,
+            type: QuizType.POSITIONING,
+            isActive: true,
+        },
+        competencyWhere: {
+            slug: {in: competencySlugs},
+            jobs: {some: {jobFamilyId: jobFamily.id}},
+        },
+    };
+};
+
+const savePositioningQuizzes = async (
+    kind: PositioningImportScopeKind,
+    payload: PositioningQuizImportPayload,
+) => {
+    const normalizedPayload = normalizePositioningQuizImportPayload(payload);
+    const competencySlugs = Array.from(
+        new Set(
+            normalizedPayload.quizzes.flatMap((quiz) =>
+                quiz.questions.map((question) => question.competencySlug),
+            ),
+        ),
+    );
+
+    return prisma.$transaction(async (tx) => {
+        const target = await resolvePositioningImportTarget(
+            tx,
+            kind,
+            normalizedPayload.slug,
+            competencySlugs,
+        );
+
+        await tx.quiz.updateMany({
+            where: target.quizWhere,
             data: {
                 isActive: false,
             },
         });
 
-        // await tx.quiz.deleteMany({where: {jobId: job.id}});
-
-        const competencySlugs = new Set<string>();
-        for (const quiz of payload.quizzes ?? []) {
-            for (const question of quiz.questions ?? []) {
-                competencySlugs.add(question.competencySlug);
-            }
-        }
-
-        const competencies = competencySlugs.size
+        const competencies = competencySlugs.length
             ? await tx.competency.findMany({
-                where: {jobs: {some: {id: job.id}}},
+                where: target.competencyWhere,
+                select: {
+                    id: true,
+                    slug: true,
+                },
             })
             : [];
 
-        const competencyMap = new Map<string, string>();
-        competencies.forEach((c) => competencyMap.set(c.slug, c.id));
+        const competencyMap = new Map(
+            competencies.map((competency) => [competency.slug, competency.id]),
+        );
 
-        const resolveCompetencyId = (slug: string): string | undefined => {
-            return competencyMap.get(slug);
-        };
+        competencySlugs.forEach((competencySlug) => {
+            if (!competencyMap.has(competencySlug)) {
+                throw new Error(
+                    `Compétence introuvable pour le slug "${competencySlug}" dans le scope ${kind} "${normalizedPayload.slug}"`,
+                );
+            }
+        });
 
         const createdQuizzes = [];
-
-        const sortedQuizzes = [...(payload.quizzes ?? [])].sort((a, b) => a.index - b.index);
+        const sortedQuizzes = [...normalizedPayload.quizzes].sort(
+            (left, right) => left.index - right.index,
+        );
 
         for (const quizPayload of sortedQuizzes) {
-            const questionLevels = quizPayload.questions.map((q) => difficultyToLevel(q.difficulty));
+            const sortedQuestions = [...quizPayload.questions].sort(
+                (left, right) => left.index - right.index,
+            );
+            const questionLevels = sortedQuestions.map((question) =>
+                difficultyToLevel(question.difficulty),
+            );
             const quizLevel = pickHighestLevel(questionLevels);
 
-            const data = {
-                jobId: job.id,
-                title: quizPayload.title,
-                description: quizPayload.description ?? '',
-                level: quizLevel,
-                items: {
-                    create: quizPayload.questions
-                        .sort((a, b) => a.index - b.index)
-                        .map((question) => {
-                            const competencyId = resolveCompetencyId(question.competencySlug);
+            const createdQuiz = await tx.quiz.create({
+                data: {
+                    ...target.quizData,
+                    positioningIndex: quizPayload.index,
+                    title: quizPayload.title,
+                    description: quizPayload.description ?? '',
+                    level: quizLevel,
+                    items: {
+                        create: sortedQuestions.map((question) => {
+                            const competencyId = competencyMap.get(question.competencySlug);
                             if (!competencyId) {
                                 throw new Error(
                                     `Compétence introuvable pour le slug "${question.competencySlug}"`,
@@ -1121,8 +1270,8 @@ export const savePositioningQuizzesForJob = async (payload: PositioningQuizImpor
                                         mediaUrl: question.mediaUrl ?? '',
                                         metadata: question.metadata ?? undefined,
                                         responses: {
-                                            create: question.responses
-                                                .sort((a, b) => a.index - b.index)
+                                            create: [...question.responses]
+                                                .sort((left, right) => left.index - right.index)
                                                 .map((response) => ({
                                                     text: response.text,
                                                     metadata: response.metadata ?? undefined,
@@ -1134,11 +1283,8 @@ export const savePositioningQuizzesForJob = async (payload: PositioningQuizImpor
                                 },
                             };
                         }),
+                    },
                 },
-            };
-
-            const createdQuiz = await tx.quiz.create({
-                data: data,
                 include: {
                     items: {
                         include: {
@@ -1156,16 +1302,23 @@ export const savePositioningQuizzesForJob = async (payload: PositioningQuizImpor
             createdQuizzes.push(createdQuiz);
         }
 
-        // link quizzes to job
-        await tx.job.update({
-            where: {id: job.id},
-            data: {
-                quizzes: {
-                    connect: createdQuizzes.map((q) => ({id: q.id})),
-                },
-            },
-        });
-
-        return {job, quizzes: createdQuizzes};
+        return {
+            scope: kind,
+            slug: target.slug,
+            title: target.title,
+            quizzes: createdQuizzes,
+        };
     });
+};
+
+export const savePositioningQuizzesForJob = async (
+    payload: PositioningQuizImportPayload,
+) => {
+    return savePositioningQuizzes('JOB', payload);
+};
+
+export const savePositioningQuizzesForJobFamily = async (
+    payload: PositioningQuizImportPayload,
+) => {
+    return savePositioningQuizzes('JOB_FAMILY', payload);
 };

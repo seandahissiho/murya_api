@@ -15,9 +15,12 @@ const app = require("../src/index").default as Express;
 const moduleService = require("../src/services/modules.services") as typeof import("../src/services/modules.services");
 const rewardsService = require("../src/services/rewards.services") as typeof import("../src/services/rewards.services");
 const resourceGenerationService = require("../src/services/resource_generation.service") as typeof import("../src/services/resource_generation.service");
+const resourceService = require("../src/services/resources.services") as typeof import("../src/services/resources.services");
+const jobsService = require("../src/services/jobs.services") as typeof import("../src/services/jobs.services");
 const searchService = require("../src/services/search.services") as typeof import("../src/services/search.services");
 const uploadService = require("../src/services/upload.services") as typeof import("../src/services/upload.services");
 const auditLogService = require("../src/services/audit_logs.services") as typeof import("../src/services/audit_logs.services");
+const serviceErrorUtils = require("../src/utils/serviceError") as typeof import("../src/utils/serviceError");
 const db = require("../src/config/db") as typeof import("../src/config/db");
 const jwt = require("jsonwebtoken") as typeof import("jsonwebtoken");
 const currencyLedger = require("../src/utils/currencyLedger") as typeof import("../src/utils/currencyLedger");
@@ -138,6 +141,25 @@ const requestJson = async (path: string, init?: RequestInit) => {
     };
 };
 
+const withEnv = async (name: string, value: string | undefined, run: () => Promise<void>) => {
+    const previous = process.env[name];
+    if (value === undefined) {
+        delete process.env[name];
+    } else {
+        process.env[name] = value;
+    }
+
+    try {
+        await run();
+    } finally {
+        if (previous === undefined) {
+            delete process.env[name];
+        } else {
+            process.env[name] = previous;
+        }
+    }
+};
+
 test("GET /api/modules rejects invalid limit values", async () => {
     const response = await requestJson("/api/modules?limit=0");
 
@@ -254,6 +276,152 @@ test("GET /api/users/:userId/modules rejects cross-user access for non-admin act
             headers: {
                 Authorization: "Bearer signed-token",
             },
+        });
+
+        assert.equal(response.status, 403);
+        assert.deepEqual(response.body, {code: MURYA_ERROR.FORBIDDEN});
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("POST /api/jobs requires admin authentication or a valid internal API key", async () => {
+    const response = await requestJson("/api/jobs", {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+        },
+        body: JSON.stringify({jobTitle: "Data Analyst"}),
+    });
+
+    assert.equal(response.status, 401);
+    assert.deepEqual(response.body, {code: MURYA_ERROR.AUTH_REQUIRED});
+});
+
+test("POST /api/jobs rejects authenticated non-admin actors", async () => {
+    const restores = createAuthPatches({isAdmin: false});
+
+    try {
+        const response = await requestJson("/api/jobs", {
+            method: "POST",
+            headers: {
+                Authorization: "Bearer signed-token",
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({jobTitle: "Data Analyst"}),
+        });
+
+        assert.equal(response.status, 403);
+        assert.deepEqual(response.body, {code: MURYA_ERROR.FORBIDDEN});
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("POST /api/jobs/:slug/positioning-quizzes accepts a valid internal API key", async () => {
+    const restores = [
+        patch(jobsService, "savePositioningQuizzesForJob", async (payload: any) => ({
+            slug: payload.slug,
+            imported: true,
+        })),
+    ];
+
+    try {
+        await withEnv("MURYA_API_KEY", "integration-key", async () => {
+            const response = await requestJson("/api/jobs/data-analyst/positioning-quizzes", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "x-api-key": "integration-key",
+                },
+                body: JSON.stringify({jobTitle: "Data Analyst"}),
+            });
+
+            assert.equal(response.status, 201);
+            assert.deepEqual(response.body, {
+                data: {
+                    slug: "data-analyst",
+                    imported: true,
+                },
+            });
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("POST /api/jobFamilies/:slug/positioning-quizzes accepts admin authentication", async () => {
+    const restores = [
+        ...createAuthPatches({isAdmin: true}),
+        patch(jobsService, "savePositioningQuizzesForJobFamily", async (payload: any) => ({
+            slug: payload.slug,
+            imported: true,
+        })),
+    ];
+
+    try {
+        const response = await requestJson("/api/jobFamilies/data-family/positioning-quizzes", {
+            method: "POST",
+            headers: {
+                Authorization: "Bearer signed-token",
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({jobTitle: "Data Family"}),
+        });
+
+        assert.equal(response.status, 201);
+        assert.deepEqual(response.body, {
+            data: {
+                slug: "data-family",
+                imported: true,
+            },
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("POST /api/resources/:id/open returns NOT_FOUND when the resource service reports a missing resource", async () => {
+    const restores = [
+        ...createAuthPatches(),
+        patch(resourceService, "openResource", async () => {
+            throw new serviceErrorUtils.ServiceError("missing", 404, MURYA_ERROR.NOT_FOUND);
+        }),
+    ];
+
+    try {
+        const response = await requestJson("/api/resources/resource-1/open", {
+            method: "POST",
+            headers: {
+                Authorization: "Bearer signed-token",
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({}),
+        });
+
+        assert.equal(response.status, 404);
+        assert.deepEqual(response.body, {code: MURYA_ERROR.NOT_FOUND});
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("POST /api/resources/:id/collect returns FORBIDDEN when the resource service denies access", async () => {
+    const restores = [
+        ...createAuthPatches(),
+        patch(resourceService, "collectResource", async () => {
+            throw new serviceErrorUtils.ServiceError("forbidden", 403, MURYA_ERROR.FORBIDDEN);
+        }),
+    ];
+
+    try {
+        const response = await requestJson("/api/resources/resource-1/collect", {
+            method: "POST",
+            headers: {
+                Authorization: "Bearer signed-token",
+                "Content-Type": "application/json",
+            },
+            body: JSON.stringify({}),
         });
 
         assert.equal(response.status, 403);

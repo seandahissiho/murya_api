@@ -717,6 +717,7 @@ model Quiz {
   id          String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   jobId       String?    @db.Uuid
   jobFamilyId String?    @db.Uuid
+  positioningIndex Int?
   title       String?
   description String?
   level       Level      @default(EASY)

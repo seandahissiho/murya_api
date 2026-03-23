@@ -18,7 +18,6 @@ import {DateTime} from 'luxon';
 import {prisma} from "../config/db";
 import {getTranslationsMap, resolveFields} from "../i18n/translate";
 import {MURYA_ERROR} from "../constants/errorCodes";
-import {buildGenerateQuizInput} from "./quiz_gen/build-generate-quiz-input";
 import {enqueueMciJob, getRedisClient} from "../config/redis";
 import {computeWaveformFromMediaUrl} from "../utils/waveform";
 import {assignPositioningQuestsForUserJob, getActiveUserJobQuestGroup, trackEvent} from "./quests.services";
@@ -26,6 +25,12 @@ import {realtimeBus} from "../realtime/realtimeBus";
 import {selectRankingNeighbors} from "../utils/ranking";
 import {applyDiamondsLedgerDelta} from "../utils/currencyLedger";
 import {isSameDayInTimezone, normalizeTimezone} from "../utils/timezone";
+import {generateDailyQuizFromContext} from "../mci/agents/dailyQuizAgent";
+import {
+    resolveDailyQuizGenerationContext,
+    type DailyQuizGenerationContext,
+} from "./quiz_gen/daily-quiz-generation-context";
+import type {QuizOutput} from "../mci/schemas/quiz.schema";
 
 const IRT_LEARNING_RATE = 0.1;
 const PREVIEW_COMPETENCY_CACHE_TTL_SECONDS = 30;
@@ -856,8 +861,16 @@ export const retrievePositioningQuizForJob = async (userJob: any, lang: string =
         select: {
             id: true,
             quizzes: {
-                where: {type: QuizType.POSITIONING, isActive: true},
-                include: {}
+                where: {
+                    type: QuizType.POSITIONING,
+                    isActive: true,
+                    quiz: {
+                        is: {
+                            isActive: true,
+                        },
+                    },
+                },
+                select: {quizId: true, index: true}
             },
         },
     });
@@ -869,7 +882,16 @@ export const retrievePositioningQuizForJob = async (userJob: any, lang: string =
     if (quizzes.length === 0) {
         await createUserQuizzesForJob(userJob.id, userJob.jobId, userJob.userId);
         quizzes = await prisma.userQuiz.findMany({
-            where: {userJobId: userJob.id, type: QuizType.POSITIONING, isActive: true},
+            where: {
+                userJobId: userJob.id,
+                type: QuizType.POSITIONING,
+                isActive: true,
+                quiz: {
+                    is: {
+                        isActive: true,
+                    },
+                },
+            },
             select: {quizId: true, index: true},
         });
     }
@@ -878,7 +900,17 @@ export const retrievePositioningQuizForJob = async (userJob: any, lang: string =
     // const quizzes = job.q || [];
 
     const completionCount = await prisma.userQuiz.count({
-        where: {userJobId: userJob.id, status: UserQuizStatus.COMPLETED, type: QuizType.POSITIONING},
+        where: {
+            userJobId: userJob.id,
+            status: UserQuizStatus.COMPLETED,
+            type: QuizType.POSITIONING,
+            isActive: true,
+            quiz: {
+                is: {
+                    isActive: true,
+                },
+            },
+        },
     });
     const currentIndex = (completionCount || userJob.completedQuizzes || 0);
     if (currentIndex >= quizzes.length) {
@@ -916,14 +948,51 @@ export const retrievePositioningQuizForJob = async (userJob: any, lang: string =
     return await localizeQuizContent(quiz, lang);
 };
 
+async function deactivateStalePositioningUserQuizzes(userJobId: string) {
+    const staleUserQuizzes = await prisma.userQuiz.findMany({
+        where: {
+            userJobId,
+            type: QuizType.POSITIONING,
+            isActive: true,
+            quiz: {
+                is: {
+                    isActive: false,
+                },
+            },
+        },
+        select: {id: true},
+    });
+
+    if (staleUserQuizzes.length === 0) {
+        return;
+    }
+
+    await prisma.userQuiz.updateMany({
+        where: {
+            id: {in: staleUserQuizzes.map((item) => item.id)},
+        },
+        data: {
+            isActive: false,
+        },
+    });
+}
+
+const getPositioningQuizOrderBy = () => ([
+    {positioningIndex: 'asc' as const},
+    {createdAt: 'asc' as const},
+]);
+
 async function createUserQuizzesForJob(userJobId: string, jobId: string, userId: string) {
+    await deactivateStalePositioningUserQuizzes(userJobId);
+
     const jobQuizzes = (await prisma.job.findUnique({
             where: {id: jobId},
             select: {
                 quizzes: {
-                    where: {type: QuizType.POSITIONING},
+                    where: {type: QuizType.POSITIONING, isActive: true},
                     select: {
                         id: true,
+                        positioningIndex: true,
                         items: {
                             select: {
                                 pointsOverride: true,
@@ -935,7 +1004,7 @@ async function createUserQuizzesForJob(userJobId: string, jobId: string, userId:
                             },
                         },
                     },
-                    orderBy: {createdAt: 'asc'},
+                    orderBy: getPositioningQuizOrderBy(),
                 }
             },
         }
@@ -946,20 +1015,32 @@ async function createUserQuizzesForJob(userJobId: string, jobId: string, userId:
 
     // check if user has any assigned quizzes for this job
     let userQuizzes = await prisma.userQuiz.findMany({
-        where: {userJobId: userJobId},
+        where: {
+            userJobId: userJobId,
+            type: QuizType.POSITIONING,
+            isActive: true,
+            quiz: {
+                is: {
+                    isActive: true,
+                },
+            },
+        },
     });
 
     if (userQuizzes.length === 0) {
         // create the userQuiz entries
-        let index = 0;
         for (const quiz of jobQuizzes) {
-            const userQuiz = await prisma.userQuiz.create({
+            const userQuizIndex: number =
+                typeof quiz.positioningIndex === 'number'
+                    ? Math.max(quiz.positioningIndex - 1, 0)
+                    : userQuizzes.length;
+            const userQuiz: any = await prisma.userQuiz.create({
                 data: {
                     userJobId: userJobId,
                     quizId: quiz.id,
                     type: QuizType.POSITIONING,
                     status: UserQuizStatus.ASSIGNED,
-                    index: index++,
+                    index: userQuizIndex,
                     maxScore: quiz.items.reduce(
                         (sum, item) => sum + getEffectivePoints(item, item.question),
                         0,
@@ -987,13 +1068,7 @@ async function createUserQuizzesForJobFamily(userJobId: string, jobFamilyId: str
         throw new Error('JobFamily manquante pour ce UserJob');
     }
 
-    const existing = await prisma.userQuiz.findMany({
-        where: {userJobId, type: QuizType.POSITIONING},
-        select: {id: true},
-    });
-    if (existing.length) {
-        return;
-    }
+    await deactivateStalePositioningUserQuizzes(userJobId);
 
     const quizzes = await prisma.quiz.findMany({
         where: {
@@ -1001,7 +1076,9 @@ async function createUserQuizzesForJobFamily(userJobId: string, jobFamilyId: str
             type: QuizType.POSITIONING,
             isActive: true,
         },
-        include: {
+        select: {
+            id: true,
+            positioningIndex: true,
             items: {
                 select: {
                     pointsOverride: true,
@@ -1009,23 +1086,43 @@ async function createUserQuizzesForJobFamily(userJobId: string, jobFamilyId: str
                 },
             },
         },
-        orderBy: {createdAt: 'asc'},
+        orderBy: getPositioningQuizOrderBy(),
     });
 
     if (!quizzes.length || quizzes.length < 5) {
         throw new Error('Not enough positioning quizzes available for this job family');
     }
 
-    let index = 0;
-    const created = [];
+    const existing = await prisma.userQuiz.findMany({
+        where: {
+            userJobId,
+            type: QuizType.POSITIONING,
+            isActive: true,
+            quiz: {
+                is: {
+                    isActive: true,
+                },
+            },
+        },
+        select: {id: true},
+    });
+    if (existing.length) {
+        return;
+    }
+
+    const created: any[] = [];
     for (const quiz of quizzes) {
-        const userQuiz = await prisma.userQuiz.create({
+        const userQuizIndex: number =
+            typeof quiz.positioningIndex === 'number'
+                ? Math.max(quiz.positioningIndex - 1, 0)
+                : created.length;
+        const userQuiz: any = await prisma.userQuiz.create({
             data: {
                 userJobId,
                 quizId: quiz.id,
                 type: QuizType.POSITIONING,
                 status: UserQuizStatus.ASSIGNED,
-                index: index++,
+                index: userQuizIndex,
                 maxScore: quiz.items.reduce(
                     (sum, item) => sum + getEffectivePoints(item, item.question),
                     0,
@@ -1059,7 +1156,16 @@ export const retrieveDailyQuizForJob = async (
         let userJob: any = await prisma.userJob.findUnique({
             where: {userId_jobFamilyId: {userId, jobFamilyId: resolved.jobFamilyId!}},
             select: {
-                quizzes: true,
+                quizzes: {
+                    where: {
+                        isActive: true,
+                        quiz: {
+                            is: {
+                                isActive: true,
+                            },
+                        },
+                    },
+                },
                 id: true,
                 userId: true,
                 selectedJobs: {where: {isSelected: true}, select: {jobId: true}},
@@ -1070,7 +1176,16 @@ export const retrieveDailyQuizForJob = async (
             userJob = await prisma.userJob.findUnique({
                 where: {id: created.id},
                 select: {
-                    quizzes: true,
+                    quizzes: {
+                        where: {
+                            isActive: true,
+                            quiz: {
+                                is: {
+                                    isActive: true,
+                                },
+                            },
+                        },
+                    },
                     id: true,
                     userId: true,
                     selectedJobs: {where: {isSelected: true}, select: {jobId: true}},
@@ -1084,7 +1199,17 @@ export const retrieveDailyQuizForJob = async (
         await createUserQuizzesForJobFamily(userJob.id, resolved.jobFamilyId!);
 
         const completionCount = await prisma.userQuiz.count({
-            where: {userJobId: userJob.id, status: UserQuizStatus.COMPLETED, type: QuizType.POSITIONING},
+            where: {
+                userJobId: userJob.id,
+                status: UserQuizStatus.COMPLETED,
+                type: QuizType.POSITIONING,
+                isActive: true,
+                quiz: {
+                    is: {
+                        isActive: true,
+                    },
+                },
+            },
         });
         const currentIndex = completionCount || 0;
         if (completionCount < 5) {
@@ -1094,7 +1219,18 @@ export const retrieveDailyQuizForJob = async (
         if (!positioningQuiz) {
             const refreshed = await prisma.userJob.findUnique({
                 where: {id: userJob.id},
-                select: {quizzes: true},
+                select: {
+                    quizzes: {
+                        where: {
+                            isActive: true,
+                            quiz: {
+                                is: {
+                                    isActive: true,
+                                },
+                            },
+                        },
+                    },
+                },
             });
             const refreshedQuiz = refreshed?.quizzes.find(
                 (uq: UserQuiz) => uq.type === QuizType.POSITIONING && uq.index === currentIndex
@@ -1231,7 +1367,17 @@ export const retrieveDailyQuizForJob = async (
     }
 
     const completionCount = await prisma.userQuiz.count({
-        where: {userJobId: userJob.id, status: UserQuizStatus.COMPLETED, type: QuizType.POSITIONING},
+        where: {
+            userJobId: userJob.id,
+            status: UserQuizStatus.COMPLETED,
+            type: QuizType.POSITIONING,
+            isActive: true,
+            quiz: {
+                is: {
+                    isActive: true,
+                },
+            },
+        },
         skip: 0,
     });
     const completedPositioningQuiz = completionCount >= 5;
@@ -1401,33 +1547,6 @@ async function updateUserJobStats(
     });
 }
 
-type GeneratedQuizResponseDto = {
-    text: string;
-    isCorrect: boolean;
-    index?: number;
-    metadata?: any;
-};
-
-type GeneratedQuizQuestionDto = {
-    text: string;
-    competencySlug: string;
-    difficulty?: string;
-    type?: string;
-    timeLimitInSeconds?: number;
-    points?: number;
-    mediaUrl?: string | null;
-    metadata?: any;
-    index?: number;
-    responses: GeneratedQuizResponseDto[];
-};
-
-type GeneratedQuizDto = {
-    title: string;
-    description?: string;
-    level?: string;
-    questions: GeneratedQuizQuestionDto[];
-};
-
 const mapDifficultyToLevel = (difficulty?: string): Level => {
     const normalized = difficulty?.toUpperCase();
     if (normalized === 'EASY') return Level.EASY;
@@ -1513,128 +1632,47 @@ const computeCompetencyRating = (masteryNow: number, targetScore0to5: number | n
     return CompetencyRating.TRES_MAUVAIS;
 };
 
-export async function generateAndPersistDailyQuiz(userId: string, userJobId: string, jobId?: string) {
-    const agentUrl = process.env.QUIZ_GENERATION_URL || process.env.QUIZ_AGENT_URL;
-    if (!agentUrl) {
-        throw new Error('QUIZ_GENERATION_URL (ou QUIZ_AGENT_URL) non configuré');
-    }
-
-    const existingAssigned = await prisma.userQuiz.findFirst({
-        where: {userJobId, type: QuizType.DAILY, status: UserQuizStatus.ASSIGNED},
-        select: {id: true},
-    });
-    if (existingAssigned) {
-        return existingAssigned;
-    }
-
-    const userJob = await prisma.userJob.findUnique({
-        where: {id: userJobId},
-        include: {
-            selectedJobs: true,
-        },
-    });
-    if (!userJob) {
-        throw new Error('UserJob introuvable pour la génération');
-    }
-
-    const activeJobIds =
-        userJob.scope === UserJobScope.JOB
-            ? userJob.jobId
-                ? [userJob.jobId]
-                : []
-            : userJob.selectedJobs.filter((sj) => sj.isSelected).map((sj) => sj.jobId);
-
-    if (!activeJobIds.length) {
-        throw new Error('Aucun métier sélectionné pour la génération');
-    }
-
-    if (jobId && userJob.scope === UserJobScope.JOB && userJob.jobId !== jobId) {
-        throw new Error('Le jobId ne correspond pas au UserJob demandé');
-    }
-
-    const payload = await buildGenerateQuizInput({
-        userId,
-        userJobId,
-        selectedJobIds: userJob.scope === UserJobScope.JOB_FAMILY ? activeJobIds : undefined,
-        generationParameters: {
-            numberOfQuestions: 10,
-            allowedQuestionTypes: [
-                QuizQuestionType.single_choice,
-            ],
-            focusWeakCompetenciesRatio: 0.6,
-            includeStrongForReviewRatio: 0.2,
-            avoidQuestionIds: [],
-            targetJobProgressionLevel: mapLeagueTierToProgressionLevel(userJob.leagueTier),
-        },
-    });
-
-    const response = await fetch(`${agentUrl}/generate-quiz`, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-    });
-
-    if (!response.ok) {
-        throw new Error(`Echec de génération de quiz (status ${response.status})`);
-    }
-
-    const body = await response.json();
-    const generated: GeneratedQuizDto = body?.quiz ?? body;
-
-    if (!generated || !generated.questions?.length) {
-        throw new Error('Réponse de génération invalide (questions absentes)');
-    }
-
-    const jobIdsForQuiz = userJob.scope === UserJobScope.JOB ? [userJob.jobId!] : activeJobIds;
-    const quizJobId = userJob.scope === UserJobScope.JOB ? userJob.jobId! : null;
-    const quizJobFamilyId = userJob.scope === UserJobScope.JOB_FAMILY ? userJob.jobFamilyId : null;
-
-    const jobsForCompetencies = await prisma.job.findMany({
-        where: {id: {in: jobIdsForQuiz}},
-        include: {competencies: true},
-    });
-    if (!jobsForCompetencies.length) {
-        throw new Error('Jobs introuvables pour la génération');
-    }
-
-    const competencyMap = new Map<string, string>();
-    jobsForCompetencies.forEach((j) => j.competencies.forEach((c) => competencyMap.set(c.slug, c.id)));
+const persistGeneratedDailyQuiz = async (
+    context: DailyQuizGenerationContext,
+    generated: QuizOutput,
+) => {
+    const competencyMap = new Map(
+        context.quizInput.job.competencies.map((competency) => [competency.slug, competency.id]),
+    );
 
     const quiz = await prisma.quiz.create({
         data: {
-            jobId: quizJobId,
-            jobFamilyId: quizJobFamilyId,
+            jobId: context.quizJobId,
+            jobFamilyId: context.quizJobFamilyId,
             title: generated.title,
             description: generated.description ?? '',
             level: mapDifficultyToLevel(generated.level),
             type: QuizType.DAILY,
             items: {
-                create: generated.questions.map((q, idx) => {
-                    const competencyId = competencyMap.get(q.competencySlug);
+                create: generated.questions.map((question, questionIndex) => {
+                    const competencyId = competencyMap.get(question.competencySlug);
                     if (!competencyId) {
-                        throw new Error(`Compétence inconnue pour le slug "${q.competencySlug}"`);
+                        throw new Error(`Compétence inconnue pour le slug "${question.competencySlug}"`);
                     }
-                    const index = q.index ?? idx;
+
                     return {
-                        index,
+                        index: question.index ?? questionIndex,
                         question: {
                             create: {
-                                text: q.text,
+                                text: question.text,
                                 competencyId,
-                                defaultTimeLimitS: q.timeLimitInSeconds ?? 30,
-                                defaultPoints: q.points ?? 1,
-                                level: mapDifficultyToLevel(q.difficulty),
-                                type: mapQuestionType(q.type),
-                                mediaUrl: q.mediaUrl ?? '',
-                                metadata: q.metadata ?? undefined,
+                                defaultTimeLimitS: question.timeLimitInSeconds ?? 30,
+                                defaultPoints: question.points ?? 1,
+                                level: mapDifficultyToLevel(question.difficulty),
+                                type: mapQuestionType(question.type),
+                                mediaUrl: question.mediaUrl ?? '',
+                                metadata: question.metadata ?? undefined,
                                 responses: {
-                                    create: q.responses.map((r, rIdx) => ({
-                                        text: r.text,
-                                        metadata: r.metadata ?? undefined,
-                                        isCorrect: r.isCorrect,
-                                        index: r.index ?? rIdx,
+                                    create: question.responses.map((response, responseIndex) => ({
+                                        text: response.text,
+                                        metadata: response.metadata ?? undefined,
+                                        isCorrect: response.isCorrect,
+                                        index: response.index ?? responseIndex,
                                     })),
                                 },
                             },
@@ -1657,7 +1695,7 @@ export async function generateAndPersistDailyQuiz(userId: string, userJobId: str
 
     const maxIndex = await prisma.userQuiz.aggregate({
         _max: {index: true},
-        where: {userJobId},
+        where: {userJobId: context.userJobId},
     });
     const nextIndex = (maxIndex._max.index ?? -1) + 1;
 
@@ -1667,16 +1705,16 @@ export async function generateAndPersistDailyQuiz(userId: string, userJobId: str
     );
     const maxScoreWithBonus = maxScore;
 
-    const userQuiz = await prisma.userQuiz.create({
+    return prisma.userQuiz.create({
         data: {
-            userJobId,
+            userJobId: context.userJobId,
             quizId: quiz.id,
             type: QuizType.DAILY,
             status: UserQuizStatus.ASSIGNED,
             index: nextIndex,
             maxScore,
             maxScoreWithBonus,
-            jobsSnapshot: activeJobIds,
+            jobsSnapshot: context.activeJobIds,
         },
         include: {
             quiz: {
@@ -1696,8 +1734,20 @@ export async function generateAndPersistDailyQuiz(userId: string, userJobId: str
             },
         },
     });
+};
 
-    return userQuiz;
+export async function generateAndPersistDailyQuiz(userId: string, userJobId: string, jobId?: string) {
+    const existingAssigned = await prisma.userQuiz.findFirst({
+        where: {userJobId, type: QuizType.DAILY, status: UserQuizStatus.ASSIGNED},
+        select: {id: true},
+    });
+    if (existingAssigned) {
+        return existingAssigned;
+    }
+
+    const context = await resolveDailyQuizGenerationContext({userId, userJobId, jobId});
+    const generated = await generateDailyQuizFromContext(context);
+    return persistGeneratedDailyQuiz(context, generated);
 }
 
 export async function generateAdaptiveQuizForUserJob(userId: string, userJobId: string, jobId?: string) {
@@ -1721,6 +1771,61 @@ export async function generateAdaptiveQuizForUserJob(userId: string, userJobId: 
     return await generateAndPersistDailyQuiz(userId, userJobId, jobId);
 }
 
+export type PostQuizArticleGenerationResult = {
+    generatedArticleId: string | null;
+    articleEnqueueStatus: 'enqueued' | 'generated_inline' | 'error';
+};
+
+export const generatePostQuizArticle = async (
+    userJobId: string,
+    userId: string,
+    lang?: string,
+): Promise<PostQuizArticleGenerationResult> => {
+    try {
+        const enqueued = await enqueueMciJob({
+            mode: "legacy",
+            type: "article",
+            userJobId,
+            userId,
+        });
+
+        if (enqueued) {
+            return {
+                generatedArticleId: null,
+                articleEnqueueStatus: 'enqueued',
+            };
+        }
+
+        console.warn('Article generation queue unavailable, falling back to inline generation.');
+    } catch (err) {
+        console.error('Failed to enqueue markdown article generation, falling back to inline generation', err);
+    }
+
+    try {
+        const {generateMarkdownArticleForLastQuiz} = await import("./generateMarkdownArticleForLastQuiz");
+        const generatedArticle = await generateMarkdownArticleForLastQuiz(userJobId, userId, lang);
+
+        if (generatedArticle && typeof generatedArticle === "object" && "id" in generatedArticle) {
+            const generatedArticleId = generatedArticle.id;
+            if (typeof generatedArticleId === "string") {
+                return {
+                    generatedArticleId,
+                    articleEnqueueStatus: 'generated_inline',
+                };
+            }
+        }
+
+        console.warn('Inline markdown article generation completed without a persisted resource.');
+    } catch (err) {
+        console.error('Inline markdown article generation failed', err);
+    }
+
+    return {
+        generatedArticleId: null,
+        articleEnqueueStatus: 'error',
+    };
+};
+
 
 async function generateNextQuiz(updatedUserQuiz: any, userJobId: string, userId: string, jobId: string) {
     let shouldGeneratePersonalizedQuiz = false;
@@ -1731,6 +1836,11 @@ async function generateNextQuiz(updatedUserQuiz: any, userJobId: string, userId:
             isActive: true,
             status: UserQuizStatus.ASSIGNED,
             index: {gt: updatedUserQuiz.index},
+            quiz: {
+                is: {
+                    isActive: true,
+                },
+            },
         },
         orderBy: {index: 'asc'},
     });
@@ -1743,6 +1853,11 @@ async function generateNextQuiz(updatedUserQuiz: any, userJobId: string, userId:
                 isActive: true,
                 status: UserQuizStatus.ASSIGNED,
                 index: {gt: updatedUserQuiz.index},
+                quiz: {
+                    is: {
+                        isActive: true,
+                    },
+                },
             },
         });
 
@@ -2801,24 +2916,12 @@ export const saveQuizAnswersAndComplete = async (
         quizResult = await generateNextQuiz(updatedUserQuiz, userJob.id, userId, jobIdForGeneration);
     }
 
-    const generatedArticle = null;
-    let articleEnqueueStatus: 'enqueued' | 'not_enqueued' | 'error' = 'not_enqueued';
+    let generatedArticle: string | null = null;
+    let articleEnqueueStatus: 'enqueued' | 'generated_inline' | 'not_enqueued' | 'error' = 'not_enqueued';
     if (!wasAlreadyCompleted) {
-        try {
-            const enqueued = await enqueueMciJob({
-                mode: "legacy",
-                type: "article",
-                userJobId: userJob.id,
-                userId,
-            });
-            articleEnqueueStatus = enqueued ? 'enqueued' : 'not_enqueued';
-            if (!enqueued) {
-                console.warn('Article generation not enqueued (worker-only mode).');
-            }
-        } catch (err) {
-            articleEnqueueStatus = 'error';
-            console.error('Failed to enqueue markdown article generation', err);
-        }
+        const articleResult = await generatePostQuizArticle(userJob.id, userId, lang);
+        generatedArticle = articleResult.generatedArticleId;
+        articleEnqueueStatus = articleResult.articleEnqueueStatus;
     }
 
     return {

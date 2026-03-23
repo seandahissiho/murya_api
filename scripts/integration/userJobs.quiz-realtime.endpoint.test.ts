@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {after, before, test} from "node:test";
 import {MURYA_ERROR} from "../../src/constants/errorCodes";
+import {clearMciGenerationQueue, initRedis, shutdownRedis} from "../../src/config/redis";
+import {litellmClient} from "../../src/mci/llm/litellm-adapter";
+import {quizOutputSchema} from "../../src/mci/schemas/quiz.schema";
+import {processNextMciJob} from "../../src/mci/workers/mci.worker";
+import {realtimeBus} from "../../src/realtime/realtimeBus";
 import {
     buildQuizAnswers,
     createRealIntegrationContext,
@@ -18,19 +23,125 @@ process.env.NODE_ENV ??= "test";
 process.env.RUN_HTTP = "false";
 process.env.RUN_WORKERS = "false";
 
+type RestoreFn = () => void;
+
 const SUITE = "userJobs.quiz-realtime.endpoint";
+
+const patch = (target: object, key: PropertyKey, value: unknown): RestoreFn => {
+    const store = target as Record<PropertyKey, unknown>;
+    const original = store[key];
+    store[key] = value;
+    return () => {
+        store[key] = original;
+    };
+};
+
+const restoreAll = (restores: RestoreFn[]) => {
+    for (const restore of restores.reverse()) {
+        restore();
+    }
+};
+
+const extractDailyPromptPayload = (messages: Array<{role: string; content: string}>) => {
+    const userMessage = messages.find((message) => message.role === "user")?.content ?? "";
+    const match = userMessage.match(/PROMPT_CONTEXT_JSON_START\n([\s\S]*?)\nPROMPT_CONTEXT_JSON_END/);
+    if (!match) {
+        throw new Error("Daily quiz prompt payload not found");
+    }
+
+    return JSON.parse(match[1]) as {
+        quizScope: {title: string};
+        languageCode: string;
+        targets: Array<{
+            competencySlug: string;
+            competencyName: string;
+            recommendedDifficulty?: string;
+        }>;
+    };
+};
+
+const buildDailyQuizFromPrompt = (messages: Array<{role: string; content: string}>) => {
+    const payload = extractDailyPromptPayload(messages);
+
+    return {
+        title: `${payload.quizScope.title} Daily quiz`,
+        description: `${payload.languageCode} adaptive daily quiz`,
+        level: "MEDIUM",
+        questions: payload.targets.map((target, index) => ({
+            text: `${target.competencyName} question ${index + 1}`,
+            competencySlug: target.competencySlug,
+            type: "single_choice",
+            difficulty: target.recommendedDifficulty ?? "MEDIUM",
+            timeLimitInSeconds: 30,
+            points: 1,
+            responses: [
+                {
+                    text: `${target.competencyName} correct ${index + 1}`,
+                    isCorrect: true,
+                },
+                {
+                    text: `${target.competencyName} wrong A ${index + 1}`,
+                    isCorrect: false,
+                },
+                {
+                    text: `${target.competencyName} wrong B ${index + 1}`,
+                    isCorrect: false,
+                },
+                {
+                    text: `${target.competencyName} wrong C ${index + 1}`,
+                    isCorrect: false,
+                },
+            ],
+        })),
+    };
+};
+
+const processJobsUntil = async (
+    predicate: () => Promise<boolean>,
+    maxJobs = 8,
+) => {
+    for (let index = 0; index < maxJobs; index += 1) {
+        if (await predicate()) {
+            return true;
+        }
+
+        await processNextMciJob(1);
+    }
+
+    return predicate();
+};
 
 let context: RealIntegrationContext;
 let tracker: ScenarioTimingTracker;
 let session: AuthSession;
+let restores: RestoreFn[] = [];
 
 before(async () => {
     context = await createRealIntegrationContext({
         createCatalog: true,
         createPositioningQuests: true,
-        withQuizGenerator: true,
     });
     tracker = new ScenarioTimingTracker("userJobs.quiz-realtime.endpoint.timings.json");
+
+    restores = [
+        patch(litellmClient, "chatStructured", async (messages: Array<{role: string; content: string}>, schema: unknown) => {
+            if (schema === quizOutputSchema) {
+                return buildDailyQuizFromPrompt(messages);
+            }
+
+            return {
+                title: "Guide de progression",
+                description: "Synthese de progression",
+                markdown: "# Progression\n\nContenu de test.",
+                estimatedDurationSeconds: 240,
+            };
+        }),
+    ];
+
+    await initRedis();
+    await clearMciGenerationQueue();
+    await realtimeBus.startRedisRealtimeRelay();
+
     session = await registerAndSignin(context, "quiz-user");
 
     assert.ok(context.catalog, "Catalog fixtures are required for quiz and realtime tests");
@@ -44,11 +155,18 @@ before(async () => {
 });
 
 after(async () => {
+    restoreAll(restores);
+    await clearMciGenerationQueue();
+    await shutdownRedis();
     await tracker.flush();
     await context.close();
 });
 
-const runScenario = async (t: {test: (name: string, fn: () => Promise<void>) => Promise<void>}, scenario: string, fn: () => Promise<void>) => {
+const runScenario = async (
+    t: {test: (name: string, fn: () => Promise<void>) => Promise<void>},
+    scenario: string,
+    fn: () => Promise<void>,
+) => {
     await t.test(scenario, async () => {
         await tracker.measure(SUITE, scenario, fn);
     });
@@ -61,6 +179,7 @@ test("Quiz and realtime endpoints validate payloads and progression events", asy
     let firstPositioningQuiz: any = null;
     let fifthPositioningQuiz: {quizId: string; answers: any[]} | null = null;
     let dailyQuiz: any = null;
+    let currentUserJobId = "";
 
     await runScenario(t, "GET /api/userJobs/:jobId/quiz requires authentication", async () => {
         const response = await context.harness.requestJson(`/api/userJobs/${catalog.primaryJob.id}/quiz`);
@@ -132,75 +251,110 @@ test("Quiz and realtime endpoints validate payloads and progression events", asy
         assert.deepEqual(response.body, {code: MURYA_ERROR.NOT_FOUND});
     });
 
-    await runScenario(t, "Completing the 5 POSITIONING quizzes updates progression state", async () => {
+    await runScenario(t, "Completing the 5 POSITIONING quizzes enqueues the DAILY quiz job and the worker persists it", async () => {
         const ledgerCountBefore = await context.prisma.currencyLedger.count({
             where: {userId: session.userId},
         });
 
-        for (let index = 0; index < 5; index += 1) {
-            const quizResponse = await context.harness.requestJson(`/api/userJobs/${catalog.primaryJob.id}/quiz`, {
+        const realtime = await openRealtimeStream(context.harness, session.accessToken);
+        try {
+            for (let index = 0; index < 5; index += 1) {
+                const quizResponse = await context.harness.requestJson(`/api/userJobs/${catalog.primaryJob.id}/quiz`, {
+                    headers: {
+                        Authorization: `Bearer ${session.accessToken}`,
+                    },
+                });
+
+                assert.equal(quizResponse.status, 200);
+                assert.equal(quizResponse.body?.data?.type, "POSITIONING");
+
+                const answers = buildQuizAnswers(quizResponse.body.data);
+                if (index === 4) {
+                    fifthPositioningQuiz = {
+                        quizId: quizResponse.body.data.id,
+                        answers,
+                    };
+                }
+
+                const completion = await context.harness.requestJson(
+                    `/api/userJobs/${catalog.primaryJob.id}/quiz/${quizResponse.body.data.id}`,
+                    {
+                        method: "POST",
+                        headers: jsonHeaders(session.accessToken),
+                        body: JSON.stringify({answers}),
+                    },
+                );
+
+                assert.equal(completion.status, 200);
+                assert.equal(completion.body?.data?.status, "COMPLETED");
+            }
+
+            const currentUserJob = await context.prisma.userJob.findUnique({
+                where: {
+                    userId_jobId: {
+                        userId: session.userId,
+                        jobId: catalog.primaryJob.id,
+                    },
+                },
+                select: {id: true},
+            });
+            assert.ok(currentUserJob?.id);
+            currentUserJobId = currentUserJob.id;
+
+            const completedPositionings = await context.prisma.userQuiz.count({
+                where: {
+                    userJobId: currentUserJob.id,
+                    type: "POSITIONING",
+                    status: "COMPLETED",
+                },
+            });
+            assert.equal(completedPositionings, 5);
+
+            const competencyCount = await context.prisma.userJobCompetency.count({
+                where: {userJobId: currentUserJob.id},
+            });
+            assert.ok(competencyCount > 0);
+
+            const ledgerCountAfter = await context.prisma.currencyLedger.count({
+                where: {userId: session.userId},
+            });
+            assert.equal(ledgerCountAfter, ledgerCountBefore + 5);
+
+            const beforeWorkerResponse = await context.harness.requestJson(`/api/userJobs/${catalog.primaryJob.id}/quiz`, {
                 headers: {
                     Authorization: `Bearer ${session.accessToken}`,
                 },
             });
+            assert.equal(beforeWorkerResponse.status, 200);
+            assert.deepEqual(beforeWorkerResponse.body, {data: null});
 
-            assert.equal(quizResponse.status, 200);
-            assert.equal(quizResponse.body?.data?.type, "POSITIONING");
-
-            const answers = buildQuizAnswers(quizResponse.body.data);
-            if (index === 4) {
-                context.setDailyTemplate({
-                    namespace: context.fixtures.namespace,
-                    competencySlug: catalog.competency.slug,
-                });
-                fifthPositioningQuiz = {
-                    quizId: quizResponse.body.data.id,
-                    answers,
-                };
-            }
-
-            const completion = await context.harness.requestJson(
-                `/api/userJobs/${catalog.primaryJob.id}/quiz/${quizResponse.body.data.id}`,
-                {
-                    method: "POST",
-                    headers: jsonHeaders(session.accessToken),
-                    body: JSON.stringify({answers}),
-                },
+            const eventPromise = waitForSseEvent(
+                realtime.response,
+                "quiz.available",
+                (event) => event?.payload?.userJobId === currentUserJob.id,
             );
 
-            assert.equal(completion.status, 200);
-            assert.equal(completion.body?.data?.status, "COMPLETED");
+            const hasPersistedDaily = await processJobsUntil(async () => {
+                const assignedDaily = await context.prisma.userQuiz.findFirst({
+                    where: {
+                        userJobId: currentUserJob.id,
+                        type: "DAILY",
+                        status: "ASSIGNED",
+                    },
+                    select: {id: true},
+                });
+                return Boolean(assignedDaily?.id);
+            }, 8);
+            assert.equal(hasPersistedDaily, true);
+
+            const event = await eventPromise;
+            assert.equal(event?.type, "quiz.available");
+            assert.equal(event?.userId, session.userId);
+            assert.equal(event?.payload?.userJobId, currentUserJob.id);
+            assert.equal(event?.payload?.auto_display, true);
+        } finally {
+            realtime.close();
         }
-
-        const currentUserJob = await context.prisma.userJob.findUnique({
-            where: {
-                userId_jobId: {
-                    userId: session.userId,
-                    jobId: catalog.primaryJob.id,
-                },
-            },
-            select: {id: true},
-        });
-        assert.ok(currentUserJob?.id);
-
-        const completedPositionings = await context.prisma.userQuiz.count({
-            where: {
-                userJobId: currentUserJob.id,
-                type: "POSITIONING",
-                status: "COMPLETED",
-            },
-        });
-        assert.equal(completedPositionings, 5);
-
-        const competencyCount = await context.prisma.userJobCompetency.count({
-            where: {userJobId: currentUserJob.id},
-        });
-        assert.ok(competencyCount > 0);
-
-        const ledgerCountAfter = await context.prisma.currencyLedger.count({
-            where: {userId: session.userId},
-        });
-        assert.equal(ledgerCountAfter, ledgerCountBefore + 5);
     });
 
     await runScenario(t, "Reposting a completed POSITIONING quiz stays idempotent", async () => {
@@ -229,7 +383,7 @@ test("Quiz and realtime endpoints validate payloads and progression events", asy
         assert.equal(ledgerCountAfter, ledgerCountBefore);
     });
 
-    await runScenario(t, "GET /api/userJobs/:jobId/quiz returns the generated DAILY quiz after positioning", async () => {
+    await runScenario(t, "GET /api/userJobs/:jobId/quiz returns the generated DAILY quiz after worker persistence", async () => {
         const response = await context.harness.requestJson(`/api/userJobs/${catalog.primaryJob.id}/quiz`, {
             headers: {
                 Authorization: `Bearer ${session.accessToken}`,
@@ -276,6 +430,7 @@ test("Quiz and realtime endpoints validate payloads and progression events", asy
             assert.equal(event?.userId, session.userId);
             assert.equal(event?.type, "progress.updated");
             assert.equal(event?.payload?.quizType, "DAILY");
+            assert.equal(event?.payload?.userJobId, currentUserJobId);
         } finally {
             stream.close();
         }

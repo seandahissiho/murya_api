@@ -71,6 +71,105 @@ const dedupeChunks = (chunks: KBTaggedChunk[], limit: number) => {
     return deduped;
 };
 
+const intersectSets = (left: Set<string>, right: Set<string>) =>
+    new Set<string>(Array.from(left).filter((value) => right.has(value)));
+
+type TagFilterGroup = {
+    tagType: KBTagType;
+    tagValues: string[];
+};
+
+const resolveChunkIdsForTagGroup = async (
+    tagType: KBTagType,
+    tagValue: string,
+): Promise<Set<string>> => {
+    const [chunkTags, documentTags] = await Promise.all([
+        prisma.kBChunkTag.findMany({
+            where: {
+                tagType,
+                tagValue,
+            },
+            select: { chunkId: true },
+        }),
+        prisma.kBDocumentTag.findMany({
+            where: {
+                tagType,
+                tagValue,
+            },
+            select: { documentId: true },
+        }),
+    ]);
+
+    const chunkIds = new Set<string>(chunkTags.map((tag) => tag.chunkId));
+    const documentIds = Array.from(
+        new Set(documentTags.map((tag) => tag.documentId)),
+    );
+
+    if (documentIds.length > 0) {
+        const documentChunks = await prisma.kBChunk.findMany({
+            where: { documentId: { in: documentIds } },
+            select: { id: true },
+        });
+        documentChunks.forEach((chunk) => chunkIds.add(chunk.id));
+    }
+
+    return chunkIds;
+};
+
+const getChunksByTagGroups = async (
+    tagGroups: TagFilterGroup[],
+    limit: number,
+): Promise<KBTaggedChunk[]> => {
+    let matchingChunkIds: Set<string> | null = null;
+
+    for (const group of tagGroups) {
+        const chunkIds = new Set<string>();
+        for (const value of group.tagValues) {
+            const resolved = await resolveChunkIdsForTagGroup(group.tagType, value);
+            resolved.forEach((chunkId) => chunkIds.add(chunkId));
+        }
+
+        if (chunkIds.size === 0) {
+            return [];
+        }
+
+        matchingChunkIds = matchingChunkIds
+            ? intersectSets(matchingChunkIds, chunkIds)
+            : chunkIds;
+
+        if (matchingChunkIds.size === 0) {
+            return [];
+        }
+    }
+
+    const chunks = await prisma.kBChunk.findMany({
+        where: {
+            id: { in: Array.from(matchingChunkIds ?? []) },
+        },
+        include: {
+            document: true,
+            tags: true,
+        },
+        orderBy: [
+            { documentId: "asc" },
+            { indexInDoc: "asc" },
+        ],
+        take: limit,
+    });
+
+    return dedupeChunks(
+        chunks.map((chunk) =>
+            mapChunkWithTags(
+                chunk as KBChunk & {
+                    document: KBDocument;
+                    tags: KBChunkTag[];
+                },
+            ),
+        ),
+        limit,
+    );
+};
+
 const getChunksViaDocumentTags = async (
     tagType: KBTagType,
     tagValue: string,
@@ -191,4 +290,55 @@ export async function getChunksByCompetency(
     }
 
     return getChunksViaDocumentTags(KBTagType.COMPETENCY, competencySlug, limit);
+}
+
+/**
+ * Récupère des chunks taggés à la fois pour un métier et une compétence donnés.
+ */
+export async function getChunksByJobAndCompetency(
+    jobSlug: string,
+    competencySlug: string,
+    limit = 20,
+): Promise<KBTaggedChunk[]> {
+    if (!jobSlug || jobSlug.trim().length === 0) {
+        throw new Error("jobSlug is empty");
+    }
+
+    if (!competencySlug || competencySlug.trim().length === 0) {
+        throw new Error("competencySlug is empty");
+    }
+
+    return getChunksByTagGroups(
+        [
+            { tagType: KBTagType.JOB, tagValues: [jobSlug] },
+            { tagType: KBTagType.COMPETENCY, tagValues: [competencySlug] },
+        ],
+        limit,
+    );
+}
+
+export async function getChunksByJobsAndCompetency(
+    jobSlugs: string[],
+    competencySlug: string,
+    limit = 20,
+): Promise<KBTaggedChunk[]> {
+    const normalizedJobSlugs = Array.from(
+        new Set(jobSlugs.filter((slug) => slug.trim().length > 0)),
+    );
+
+    if (normalizedJobSlugs.length === 0) {
+        throw new Error("jobSlugs is empty");
+    }
+
+    if (!competencySlug || competencySlug.trim().length === 0) {
+        throw new Error("competencySlug is empty");
+    }
+
+    return getChunksByTagGroups(
+        [
+            { tagType: KBTagType.JOB, tagValues: normalizedJobSlugs },
+            { tagType: KBTagType.COMPETENCY, tagValues: [competencySlug] },
+        ],
+        limit,
+    );
 }

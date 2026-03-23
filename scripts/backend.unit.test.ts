@@ -19,9 +19,15 @@ const commonUtils = require("../src/utils/common") as typeof import("../src/util
 const modulesControllers = require("../src/controllers/modules.controllers") as typeof import("../src/controllers/modules.controllers");
 const rewardsService = require("../src/services/rewards.services") as typeof import("../src/services/rewards.services");
 const resourceGenerationService = require("../src/services/resource_generation.service") as typeof import("../src/services/resource_generation.service");
+const userJobsService = require("../src/services/user_jobs.services") as typeof import("../src/services/user_jobs.services");
+const articleService = require("../src/services/generateMarkdownArticleForLastQuiz") as typeof import("../src/services/generateMarkdownArticleForLastQuiz");
+const onDemandGenerationService = require("../src/services/on_demand_generation.service") as typeof import("../src/services/on_demand_generation.service");
 const moduleService = require("../src/services/modules.services") as typeof import("../src/services/modules.services");
 const searchService = require("../src/services/search.services") as typeof import("../src/services/search.services");
 const uploadService = require("../src/services/upload.services") as typeof import("../src/services/upload.services");
+const mediaRenderService = require("../src/services/media_render.service") as typeof import("../src/services/media_render.service");
+const objectStorageService = require("../src/services/object_storage.service") as typeof import("../src/services/object_storage.service");
+const elevenlabsService = require("../src/services/elevenlabs.service") as typeof import("../src/services/elevenlabs.service");
 const learningResourceAccess = require("../src/services/learning_resources.access") as typeof import("../src/services/learning_resources.access");
 const i18n = require("../src/middlewares/i18n") as typeof import("../src/middlewares/i18n");
 const auditLogMiddleware = require("../src/middlewares/auditLog") as typeof import("../src/middlewares/auditLog");
@@ -32,6 +38,7 @@ const currencyLedger = require("../src/utils/currencyLedger") as typeof import("
 const rewardsUtils = require("../src/utils/rewards") as typeof import("../src/utils/rewards");
 const translate = require("../src/i18n/translate") as typeof import("../src/i18n/translate");
 const jwt = require("jsonwebtoken") as typeof import("jsonwebtoken");
+const fsPromises = require("node:fs/promises") as typeof import("node:fs/promises");
 
 type RestoreFn = () => void;
 
@@ -74,6 +81,8 @@ const restoreAll = (restores: RestoreFn[]) => {
         restore();
     }
 };
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const createActor = (overrides: Partial<Actor> = {}): Actor => ({
     userId: "user-1",
@@ -1648,5 +1657,246 @@ test("auditLogMiddleware logs audit queue failures without breaking the request 
         assert.equal((logs[0][1] as Error).message, "queue failed");
     } finally {
         restoreAll(restores);
+    }
+});
+
+test("generatePostQuizArticle enqueues article generation when Redis accepts the job", async () => {
+    const enqueuedJobs: unknown[] = [];
+    const restores = [
+        patch(redisConfig, "enqueueMciJob", async (job: unknown) => {
+            enqueuedJobs.push(job);
+            return true;
+        }),
+        patch(articleService, "generateMarkdownArticleForLastQuiz", async () => {
+            throw new Error("inline generation should not run when enqueue succeeds");
+        }),
+    ];
+
+    try {
+        const result = await userJobsService.generatePostQuizArticle("user-job-1", "user-1", "fr");
+
+        assert.deepEqual(result, {
+            generatedArticleId: null,
+            articleEnqueueStatus: "enqueued",
+        });
+        assert.deepEqual(enqueuedJobs, [{
+            mode: "legacy",
+            type: "article",
+            userId: "user-1",
+            userJobId: "user-job-1",
+        }]);
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("generatePostQuizArticle falls back to inline generation when enqueueing is unavailable", async () => {
+    const restores = [
+        patch(redisConfig, "enqueueMciJob", async () => false),
+        patch(articleService, "generateMarkdownArticleForLastQuiz", async () => ({
+            id: "resource-1",
+        })),
+    ];
+
+    try {
+        const result = await userJobsService.generatePostQuizArticle("user-job-1", "user-1", "fr");
+
+        assert.deepEqual(result, {
+            generatedArticleId: "resource-1",
+            articleEnqueueStatus: "generated_inline",
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("generatePostQuizArticle returns an error status when both enqueue and inline generation fail", async () => {
+    const restores = [
+        patch(redisConfig, "enqueueMciJob", async () => false),
+        patch(articleService, "generateMarkdownArticleForLastQuiz", async () => null),
+    ];
+
+    try {
+        const result = await userJobsService.generatePostQuizArticle("user-job-1", "user-1", "fr");
+
+        assert.deepEqual(result, {
+            generatedArticleId: null,
+            articleEnqueueStatus: "error",
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
+test("generatePodcastAudio synthesizes segments concurrently with a bounded worker pool", async () => {
+    const previousConcurrency = process.env.MCI_MEDIA_SEGMENT_CONCURRENCY;
+    process.env.MCI_MEDIA_SEGMENT_CONCURRENCY = "2";
+
+    let activeSyntheses = 0;
+    let maxConcurrentSyntheses = 0;
+    const restores = [
+        patch(elevenlabsService, "synthesizeSpeechWithElevenLabsEu", async ({text}: {text: string}) => {
+            activeSyntheses += 1;
+            maxConcurrentSyntheses = Math.max(maxConcurrentSyntheses, activeSyntheses);
+            await sleep(20);
+            activeSyntheses -= 1;
+            return {
+                audioBuffer: Buffer.from(text),
+                voiceId: `voice-${text}`,
+                provider: "ElevenLabs EU",
+                contentType: "audio/mpeg",
+            };
+        }),
+        patch(fsPromises, "writeFile", async () => undefined),
+        patch(mediaRenderService, "createSilenceMp3", async () => undefined),
+        patch(mediaRenderService, "concatAudioFiles", async () => undefined),
+        patch(mediaRenderService, "probeMediaDurationSeconds", async () => 42),
+        patch(objectStorageService, "uploadFileToObjectStorage", async () => ({
+            key: "resources/request-1/podcast.mp3",
+            url: "https://example.test/podcast.mp3",
+        })),
+    ];
+
+    try {
+        const result = await onDemandGenerationService.generatePodcastAudio({
+            request: {id: "request-1"} as any,
+            output: {
+                languageCode: "fr",
+                segments: [
+                    {index: 0, text: "segment-0", voiceHint: null, pauseMs: 0},
+                    {index: 1, text: "segment-1", voiceHint: null, pauseMs: 0},
+                    {index: 2, text: "segment-2", voiceHint: null, pauseMs: 0},
+                ],
+            } as any,
+            tempDir: "/tmp",
+        });
+
+        assert.equal(maxConcurrentSyntheses, 2);
+        assert.equal(result.durationSeconds, 42);
+        assert.deepEqual(result.voiceIds, ["voice-segment-0", "voice-segment-1", "voice-segment-2"]);
+        assert.equal(result.uploaded.url, "https://example.test/podcast.mp3");
+    } finally {
+        restoreAll(restores);
+        if (previousConcurrency === undefined) {
+            delete process.env.MCI_MEDIA_SEGMENT_CONCURRENCY;
+        } else {
+            process.env.MCI_MEDIA_SEGMENT_CONCURRENCY = previousConcurrency;
+        }
+    }
+});
+
+test("generateVideoAssets overlaps independent stages and uploads assets concurrently", async () => {
+    const previousConcurrency = process.env.MCI_MEDIA_SEGMENT_CONCURRENCY;
+    process.env.MCI_MEDIA_SEGMENT_CONCURRENCY = "2";
+
+    let activeSyntheses = 0;
+    let maxConcurrentSyntheses = 0;
+    let activeUploads = 0;
+    let maxConcurrentUploads = 0;
+    let concatStartedAt = 0;
+    let concatEndedAt = 0;
+    let renderStartedAt = 0;
+    let renderEndedAt = 0;
+
+    const restores = [
+        patch(mediaRenderService, "assertFfmpegAvailable", async () => undefined),
+        patch(elevenlabsService, "synthesizeSpeechWithElevenLabsEu", async ({text}: {text: string}) => {
+            activeSyntheses += 1;
+            maxConcurrentSyntheses = Math.max(maxConcurrentSyntheses, activeSyntheses);
+            await sleep(20);
+            activeSyntheses -= 1;
+            return {
+                audioBuffer: Buffer.from(text),
+                voiceId: `voice-${text}`,
+                provider: "ElevenLabs EU",
+                contentType: "audio/mpeg",
+            };
+        }),
+        patch(fsPromises, "writeFile", async () => undefined),
+        patch(mediaRenderService, "probeMediaDurationSeconds", async (inputPath: string) => {
+            if (inputPath.endsWith("video.mp4")) {
+                await sleep(10);
+                return 64;
+            }
+            await sleep(5);
+            return 6;
+        }),
+        patch(mediaRenderService, "concatAudioFiles", async () => {
+            concatStartedAt = Date.now();
+            await sleep(30);
+            concatEndedAt = Date.now();
+        }),
+        patch(mediaRenderService, "renderSlidesVideo", async () => {
+            renderStartedAt = Date.now();
+            await sleep(30);
+            renderEndedAt = Date.now();
+        }),
+        patch(mediaRenderService, "muxVideoWithAudio", async () => undefined),
+        patch(mediaRenderService, "extractVideoThumbnail", async () => {
+            await sleep(10);
+        }),
+        patch(objectStorageService, "uploadFileToObjectStorage", async ({key}: {key: string}) => {
+            activeUploads += 1;
+            maxConcurrentUploads = Math.max(maxConcurrentUploads, activeUploads);
+            await sleep(20);
+            activeUploads -= 1;
+            return {
+                key,
+                url: `https://example.test/${key}`,
+            };
+        }),
+    ];
+
+    try {
+        const result = await onDemandGenerationService.generateVideoAssets({
+            request: {id: "request-2"} as any,
+            output: {
+                languageCode: "fr",
+                scenes: [
+                    {
+                        index: 0,
+                        slideTitle: "Intro",
+                        bullets: ["a", "b"],
+                        narration: "scene-0",
+                        visualHint: "hint-0",
+                        durationSeconds: 5,
+                    },
+                    {
+                        index: 1,
+                        slideTitle: "Middle",
+                        bullets: ["c", "d"],
+                        narration: "scene-1",
+                        visualHint: "hint-1",
+                        durationSeconds: 5,
+                    },
+                    {
+                        index: 2,
+                        slideTitle: "End",
+                        bullets: ["e", "f"],
+                        narration: "scene-2",
+                        visualHint: "hint-2",
+                        durationSeconds: 5,
+                    },
+                ],
+            } as any,
+            tempDir: "/tmp",
+        });
+
+        assert.equal(maxConcurrentSyntheses, 2);
+        assert.ok(concatStartedAt > 0);
+        assert.ok(renderStartedAt > 0);
+        assert.ok(concatStartedAt < renderEndedAt && renderStartedAt < concatEndedAt);
+        assert.equal(maxConcurrentUploads, 2);
+        assert.equal(result.durationSeconds, 64);
+        assert.deepEqual(result.voiceIds, ["voice-scene-0", "voice-scene-1", "voice-scene-2"]);
+        assert.equal(result.videoUpload.url, "https://example.test/resources/request-2/video.mp4");
+        assert.equal(result.thumbnailUpload.url, "https://example.test/resources/request-2/thumbnail.jpg");
+    } finally {
+        restoreAll(restores);
+        if (previousConcurrency === undefined) {
+            delete process.env.MCI_MEDIA_SEGMENT_CONCURRENCY;
+        } else {
+            process.env.MCI_MEDIA_SEGMENT_CONCURRENCY = previousConcurrency;
+        }
     }
 });

@@ -1,20 +1,20 @@
-// src/agents/positioningQuizzesAgent/persistPositioningQuizzesForJob.ts
 import "dotenv/config";
-import {BuiltQuizWithQuestions, JobWithCompetencies, QuestionWithResponses} from "./types";
-import {buildAllPositioningQuizzesForJob} from "./buildAllPositioningQuizzesForJob";
+import {
+    buildAllPositioningQuizzes,
+} from "./buildAllPositioningQuizzesForJob";
+import {
+    LoadedPositioningScope,
+    PositioningGenerationScope,
+    PositioningQuizImportPayloadDto,
+    PositioningQuizzesResult,
+} from "./types";
 
-const API_BASE_URL =
-    process.env.API_BASE_URL!;
-
-const API_KEY_HEADER_NAME = "x-api-key"; // adapte si besoin
+const API_BASE_URL = process.env.API_BASE_URL!;
+const API_KEY_HEADER_NAME = "x-api-key";
 const API_KEY_VALUE = process.env.MURYA_API_KEY ?? "";
 
-function nowIso() {
-    return new Date().toISOString();
-}
-
 export interface PersistResult {
-    jobTitle: string;
+    title: string;
     slug: string;
     quizzesCount: number;
     status: number;
@@ -22,70 +22,53 @@ export interface PersistResult {
     url: string;
 }
 
-/**
- * Génère les 5 quizzes de positionnement pour un job
- * puis les envoie à l'API Murya :
- *
- * POST /jobs/:slug/positioning-quizzes
- *
- * Body = le résultat de buildAllPositioningQuizzesForJob
- */
-export async function persistPositioningQuizzesForJob(
-    slug: string,
-    jobObject?: JobWithCompetencies
-): Promise<PersistResult> {
-    const globalStart = Date.now();
-    console.log(
-        `[Agent2][persistPositioningQuizzesForJob][${nowIso()}] START for job "${slug}"`
-    );
-
-    // 1) Construire tous les quizzes de positionnement via l'agent 2
-    const buildStart = Date.now();
-    const quizzesResult = await buildAllPositioningQuizzesForJob(
-        slug,
-        jobObject
-    );
-
-    const buildDuration = Date.now() - buildStart;
-
-    console.log(
-        `[Agent2][persistPositioningQuizzesForJob][${nowIso()}] Built ${quizzesResult.quizzes.length} quizzes for "${quizzesResult.jobTitle}" (${quizzesResult.slug}) in ${buildDuration} ms`
-    );
-
-    // 2) Appel API Murya
-    const url = `${API_BASE_URL}/jobs/${encodeURIComponent(
-        quizzesResult.slug
-    )}/positioning-quizzes`;
-
-    // 🔥 On retire les "id" des questions avant d'envoyer à Murya
-    const sanitizedQuizzes = quizzesResult.quizzes.map((quiz: BuiltQuizWithQuestions) => {
-        return {
+export function toPositioningQuizImportPayload(
+    result: PositioningQuizzesResult,
+): PositioningQuizImportPayloadDto {
+    return {
+        title: result.title,
+        slug: result.slug,
+        quizzes: result.quizzes.map((quiz) => ({
             index: quiz.index,
             title: quiz.title,
             description: quiz.description,
-            questions: quiz.questions.map((q: QuestionWithResponses) => {
-                const { id, ...rest } = q; // on enlève l'id
-                return rest;               // rest contient text, competencySlug, difficulty, timeLimitInSeconds, points, responses, etc.
-            }),
-        };
-    });
-
-
-    const payload = {
-        jobTitle: quizzesResult.jobTitle,
-        slug: quizzesResult.slug,
-        quizzes: sanitizedQuizzes,
+            questions: quiz.questions.map((question, questionIndex) => ({
+                index: questionIndex,
+                text: question.text,
+                competencySlug: question.competencySlug,
+                difficulty: question.difficulty,
+                timeLimitInSeconds: question.timeLimitInSeconds,
+                points: question.points,
+                mediaUrl: question.mediaUrl,
+                metadata: question.metadata,
+                responses: question.responses.map((response, responseIndex) => ({
+                    index: responseIndex,
+                    text: response.text,
+                    isCorrect: response.isCorrect,
+                    metadata: response.metadata,
+                })),
+            })),
+        })),
     };
+}
 
-    console.log(
-        `[Agent2][persistPositioningQuizzesForJob][${nowIso()}] POST ${url}`
-    );
-    console.log(
-        `[Agent2][persistPositioningQuizzesForJob][${nowIso()}] Payload summary: quizzes=${payload.quizzes.length}`
-    );
+function resolvePersistenceUrl(scope: PositioningGenerationScope): string {
+    if (scope.kind === "JOB") {
+        return `${API_BASE_URL}/jobs/${encodeURIComponent(scope.slug)}/positioning-quizzes`;
+    }
 
-    const fetchStart = Date.now();
-    const res = await fetch(url, {
+    return `${API_BASE_URL}/jobFamilies/${encodeURIComponent(scope.slug)}/positioning-quizzes`;
+}
+
+export async function persistPositioningQuizzes(
+    scope: PositioningGenerationScope,
+    preloadedScope?: LoadedPositioningScope,
+): Promise<PersistResult> {
+    const result = await buildAllPositioningQuizzes(scope, preloadedScope);
+    const payload = toPositioningQuizImportPayload(result);
+    const url = resolvePersistenceUrl(scope);
+
+    const response = await fetch(url, {
         method: "POST",
         headers: {
             "Content-Type": "application/json",
@@ -93,59 +76,40 @@ export async function persistPositioningQuizzesForJob(
         },
         body: JSON.stringify(payload),
     });
-    const fetchDuration = Date.now() - fetchStart;
 
-    let responseText: string | null = null;
-
-    if (!res.ok) {
-        try {
-            responseText = await res.text();
-        } catch {
-            responseText = null;
-        }
-        console.error(
-            `[Agent2][persistPositioningQuizzesForJob][${nowIso()}] ERROR POST ${url} status=${res.status} in ${fetchDuration} ms`
-        );
-        if (responseText) {
-            console.error(
-                `[Agent2][persistPositioningQuizzesForJob][${nowIso()}] Response body: ${responseText}`
-            );
-        }
-
-        const totalDuration = Date.now() - globalStart;
-
+    if (!response.ok) {
+        const responseText = await response.text().catch(() => "");
         throw new Error(
-            `Failed to persist positioning quizzes for job "${quizzesResult.slug}" (status=${res.status}, totalDuration=${totalDuration} ms)`
+            `Failed to persist positioning quizzes for ${scope.kind} "${scope.slug}" (status=${response.status})${responseText ? `: ${responseText}` : ""}`,
         );
     }
-
-    try {
-        responseText = await res.text();
-    } catch {
-        responseText = null;
-    }
-
-    const totalDuration = Date.now() - globalStart;
-
-    console.log(
-        `[Agent2][persistPositioningQuizzesForJob][${nowIso()}] SUCCESS POST ${url} status=${res.status} in ${fetchDuration} ms`
-    );
-    if (responseText) {
-        console.log(
-            `[Agent2][persistPositioningQuizzesForJob][${nowIso()}] Response body: ${responseText}`
-        );
-    }
-
-    console.log(
-        `[Agent2][persistPositioningQuizzesForJob][${nowIso()}] END for job "${quizzesResult.jobTitle}" (${quizzesResult.slug}) -> quizzes=${quizzesResult.quizzes.length}, totalDuration=${totalDuration} ms`
-    );
 
     return {
-        jobTitle: quizzesResult.jobTitle,
-        slug: quizzesResult.slug,
-        quizzesCount: quizzesResult.quizzes.length,
-        status: res.status,
-        ok: res.ok,
+        title: result.title,
+        slug: result.slug,
+        quizzesCount: result.quizzes.length,
+        status: response.status,
+        ok: response.ok,
         url,
     };
+}
+
+export async function persistPositioningQuizzesForJob(
+    slug: string,
+    preloadedScope?: LoadedPositioningScope,
+): Promise<PersistResult> {
+    return persistPositioningQuizzes(
+        { kind: "JOB", slug },
+        preloadedScope,
+    );
+}
+
+export async function persistPositioningQuizzesForJobFamily(
+    slug: string,
+    preloadedScope?: LoadedPositioningScope,
+): Promise<PersistResult> {
+    return persistPositioningQuizzes(
+        { kind: "JOB_FAMILY", slug },
+        preloadedScope,
+    );
 }

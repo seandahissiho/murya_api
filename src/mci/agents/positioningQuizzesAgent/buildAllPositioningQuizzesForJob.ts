@@ -1,92 +1,122 @@
-// src/agents/positioning/buildAllPositioningQuizzesForJob.ts
-import {buildQuestionBankJson} from "./buildQuestionBank";
-import {generateSinglePositioningQuiz} from "./generateSinglePositioningQuiz";
-import {BuiltQuizWithQuestions, JobWithCompetencies, PositioningQuizzesResult, QuestionWithResponses,} from "./types";
+import { buildQuestionBank } from "./buildQuestionBank";
+import {
+    loadPositioningScope,
+    validateLoadedPositioningScope,
+} from "./jobRepo";
+import {
+    buildQuizCompetencyPlan,
+    generateSinglePositioningQuiz,
+} from "./generateSinglePositioningQuiz";
+import {
+    BuiltQuizWithQuestions,
+    LoadedPositioningScope,
+    PositioningGenerationScope,
+    PositioningQuizzesResult,
+} from "./types";
 
-function nowIso() {
-    return new Date().toISOString();
+const QUIZ_COUNT = 5;
+const QUESTIONS_PER_QUIZ = 10;
+
+export function validateGeneratedPositioningQuizzes(
+    scope: LoadedPositioningScope,
+    quizzes: BuiltQuizWithQuestions[],
+) {
+    if (quizzes.length !== QUIZ_COUNT) {
+        throw new Error(
+            `Expected exactly ${QUIZ_COUNT} quizzes for scope "${scope.slug}" (found ${quizzes.length})`,
+        );
+    }
+
+    const usedCompetencySlugs = new Set<string>();
+
+    quizzes.forEach((quiz) => {
+        if (quiz.questions.length !== QUESTIONS_PER_QUIZ) {
+            throw new Error(
+                `Quiz ${quiz.index} for scope "${scope.slug}" must contain exactly ${QUESTIONS_PER_QUIZ} questions`,
+            );
+        }
+
+        const quizCompetencySlugs = new Set(
+            quiz.questions.map((question) => question.competencySlug),
+        );
+        if (quizCompetencySlugs.size !== quiz.questions.length) {
+            throw new Error(
+                `Quiz ${quiz.index} for scope "${scope.slug}" contains duplicate competency slugs`,
+            );
+        }
+
+        quiz.questions.forEach((question) => {
+            if (usedCompetencySlugs.has(question.competencySlug)) {
+                throw new Error(
+                    `Competency "${question.competencySlug}" is repeated across the battery for scope "${scope.slug}"`,
+                );
+            }
+            usedCompetencySlugs.add(question.competencySlug);
+        });
+    });
+
+    if (scope.kind === "JOB") {
+        quizzes.forEach((quiz) => {
+            scope.families.forEach((family) => {
+                const count = quiz.questions.filter((question) =>
+                    family.competencies.some(
+                        (competency) => competency.slug === question.competencySlug,
+                    ),
+                ).length;
+
+                if (count !== 2) {
+                    throw new Error(
+                        `Quiz ${quiz.index} for job "${scope.slug}" must contain exactly 2 competencies from family "${family.slug}" (found ${count})`,
+                    );
+                }
+            });
+        });
+    }
+}
+
+export async function buildAllPositioningQuizzes(
+    scope: PositioningGenerationScope,
+    preloadedScope?: LoadedPositioningScope,
+): Promise<PositioningQuizzesResult> {
+    const loadedScope = validateLoadedPositioningScope(
+        preloadedScope ?? await loadPositioningScope(scope),
+    );
+    const bank = await buildQuestionBank(scope, loadedScope);
+    const questionSetsByCompetency = new Map(
+        bank.competencies.map((questionSet) => [
+            questionSet.competency.slug,
+            questionSet,
+        ]),
+    );
+    const quizPlans = buildQuizCompetencyPlan(loadedScope);
+
+    const quizzes: BuiltQuizWithQuestions[] = [];
+    for (let quizIndex = 0; quizIndex < quizPlans.length; quizIndex++) {
+        const { quiz } = await generateSinglePositioningQuiz({
+            quizIndex: quizIndex + 1,
+            scope: loadedScope,
+            selectedCompetencies: quizPlans[quizIndex],
+            questionSetsByCompetency,
+        });
+        quizzes.push(quiz);
+    }
+
+    validateGeneratedPositioningQuizzes(loadedScope, quizzes);
+
+    return {
+        scope,
+        title: loadedScope.title,
+        slug: loadedScope.slug,
+        quizzes,
+    };
 }
 
 export async function buildAllPositioningQuizzesForJob(
     slug: string,
-    jobObject?: JobWithCompetencies
+    preloadedScope?: LoadedPositioningScope,
 ): Promise<PositioningQuizzesResult> {
-    const globalStart = Date.now();
-    console.log(
-        `[Agent2][buildAllPositioningQuizzesForJob][${nowIso()}] START for job "${slug}"`
+    return buildAllPositioningQuizzes(
+        { kind: "JOB", slug },
+        preloadedScope,
     );
-
-    // 1) Construire la QuestionBankJson (questions + réponses + points + temps)
-    const bankStart = Date.now();
-    const bank = await buildQuestionBankJson(slug, jobObject);
-    const bankDuration = Date.now() - bankStart;
-
-    console.log(
-        `[Agent2][buildAllPositioningQuizzesForJob][${nowIso()}] QuestionBank built for "${bank.jobTitle}" (${bank.slug}) with ${bank.questions.length} questions in ${bankDuration} ms`
-    );
-
-    let remaining: QuestionWithResponses[] = [...bank.questions];
-    const quizzes: BuiltQuizWithQuestions[] = [];
-    const usedCompetencySlugs = new Set<string>();
-
-    console.log(
-        `[Agent2][buildAllPositioningQuizzesForJob][${nowIso()}] Initial remaining questions: ${remaining.length}`
-    );
-
-    // 2) Générer les 5 quizzes, un par un
-    for (let quizIndex = 1; quizIndex <= 5; quizIndex++) {
-        const quizStart = Date.now();
-        console.log(
-            `[Agent2][buildAllPositioningQuizzesForJob][${nowIso()}] [Quiz ${quizIndex}/5] START with ${remaining.length} questions remaining`
-        );
-
-        const {quiz, remainingQuestions} =
-            await generateSinglePositioningQuiz({
-                quizIndex,
-                jobTitle: bank.jobTitle,
-                slug: bank.slug,
-                remainingQuestions: remaining,
-                alreadyUsedCompetencySlugs: Array.from(usedCompetencySlugs),
-            });
-
-        const quizDuration = Date.now() - quizStart;
-
-        // Mettre à jour le set global des compétences utilisées
-        for (const q of quiz.questions) {
-            usedCompetencySlugs.add(q.competencySlug);
-        }
-
-        // Stat répartition des difficultés dans ce quiz
-        const diffCounts: Record<string, number> = {};
-        for (const q of quiz.questions) {
-            diffCounts[q.difficulty] = (diffCounts[q.difficulty] || 0) + 1;
-        }
-
-        remaining = remainingQuestions;
-        quizzes.push(quiz);
-
-        console.log(
-            `[Agent2][buildAllPositioningQuizzesForJob][${nowIso()}] [Quiz ${quizIndex}/5] DONE: 10 questions, difficulties=${JSON.stringify(
-                diffCounts
-            )}, duration=${quizDuration} ms, remainingQuestions=${remaining.length}`
-        );
-    }
-
-    const totalDuration = Date.now() - globalStart;
-
-    // Stat globale sur l'utilisation des questions
-    const usedCount = bank.questions.length - remaining.length;
-
-    console.log(
-        `[Agent2][buildAllPositioningQuizzesForJob][${nowIso()}] END for job "${bank.jobTitle}" (${bank.slug})`
-    );
-    console.log(
-        `[Agent2][buildAllPositioningQuizzesForJob][${nowIso()}] Summary: quizzesGenerated=5, questionsUsed=${usedCount}, questionsUnused=${remaining.length}, totalDuration=${totalDuration} ms`
-    );
-
-    return {
-        jobTitle: bank.jobTitle,
-        slug: bank.slug,
-        quizzes,
-    };
 }

@@ -25,10 +25,7 @@ export const collectResource = async (req: Request, res: Response, next: NextFun
         const resource = await resourceService.collectResource(resourceId, userId, timezone, lang);
         return sendResponse(res, 200, {data: resource});
     } catch (err) {
-        console.error('collectResource error:', err);
-        return sendResponse(res, 400, {
-            code: MURYA_ERROR.INVALID_REQUEST,
-        });
+        return sendHandledError(res, err, "collectResource error:");
     }
 };
 
@@ -51,10 +48,7 @@ export const openResource = async (req: Request, res: Response, next: NextFuncti
         const data = await resourceService.openResource(resourceId, userId, timezone, lang);
         return sendResponse(res, 200, {data});
     } catch (err) {
-        console.error('openResource error:', err);
-        return sendResponse(res, 400, {
-            code: MURYA_ERROR.INVALID_REQUEST,
-        });
+        return sendHandledError(res, err, "openResource error:");
     }
 };
 
@@ -80,10 +74,7 @@ export const readResource = async (req: Request, res: Response, next: NextFuncti
         const data = await resourceService.markResourceRead(resourceId, userId, timezone, lang, progress);
         return sendResponse(res, 200, {data});
     } catch (err) {
-        console.error('readResource error:', err);
-        return sendResponse(res, 400, {
-            code: MURYA_ERROR.INVALID_REQUEST,
-        });
+        return sendHandledError(res, err, "readResource error:");
     }
 };
 
@@ -112,10 +103,7 @@ export const likeResource = async (req: Request, res: Response, next: NextFuncti
         const data = await resourceService.likeResource(resourceId, userId, like, timezone, lang);
         return sendResponse(res, 200, {data});
     } catch (err) {
-        console.error('likeResource error:', err);
-        return sendResponse(res, 400, {
-            code: MURYA_ERROR.INVALID_REQUEST,
-        });
+        return sendHandledError(res, err, "likeResource error:");
     }
 };
 
