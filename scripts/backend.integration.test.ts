@@ -318,6 +318,36 @@ test("POST /api/jobs rejects authenticated non-admin actors", async () => {
     }
 });
 
+test("POST /api/jobs returns 400 when job import violates the daily competency minimum", async () => {
+    const restores = [
+        patch(jobsService, "createJobWithCompetencies", async () => {
+            throw new serviceErrorUtils.ServiceError(
+                "A job must expose at least 10 unique competencies to support daily quiz generation",
+                400,
+                MURYA_ERROR.INVALID_REQUEST,
+            );
+        }),
+    ];
+
+    try {
+        await withEnv("MURYA_API_KEY", "integration-key", async () => {
+            const response = await requestJson("/api/jobs", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "x-api-key": "integration-key",
+                },
+                body: JSON.stringify({jobTitle: "Data Analyst"}),
+            });
+
+            assert.equal(response.status, 400);
+            assert.deepEqual(response.body, {code: MURYA_ERROR.INVALID_REQUEST});
+        });
+    } finally {
+        restoreAll(restores);
+    }
+});
+
 test("POST /api/jobs/:slug/positioning-quizzes accepts a valid internal API key", async () => {
     const restores = [
         patch(jobsService, "savePositioningQuizzesForJob", async (payload: any) => ({

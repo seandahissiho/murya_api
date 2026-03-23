@@ -192,6 +192,77 @@ Article constraints:
     return englishPrompt(resolvedLang);
 }
 
+const buildFallbackArticle = (quizContext: QuizContext, lang: string): GeneratedArticle => {
+    const resolvedLang = normalizeLangCode(lang) || "fr";
+    const isFrench = (getBaseLang(resolvedLang) || "fr") === "fr";
+    const weakCompetencies = quizContext.competencies.slice(0, 3);
+    const weakQuestions = quizContext.weakPoints.slice(0, 2);
+
+    const title = isFrench
+        ? `Plan de progression - ${quizContext.globalSummary.jobTitle}`
+        : `Progress plan - ${quizContext.globalSummary.jobTitle}`;
+    const description = isFrench
+        ? `Synthèse pédagogique pour progresser sur ${quizContext.globalSummary.jobTitle}.`
+        : `Learning summary to improve on ${quizContext.globalSummary.jobTitle}.`;
+
+    const markdown = isFrench
+        ? [
+            `## Ce qu'il faut renforcer`,
+            weakCompetencies.length > 0
+                ? weakCompetencies
+                    .map((competency) =>
+                        `- **${competency.competencyName}** : consolider les fondamentaux et revoir les cas pratiques liés à ce point.`,
+                    )
+                    .join("\n")
+                : "- Revoir les fondamentaux techniques du parcours et s'exercer sur des cas simples.",
+            "",
+            "## Erreurs probables a corriger",
+            weakQuestions.length > 0
+                ? weakQuestions
+                    .map((question, index) =>
+                        `${index + 1}. **${question.competencyName}** : ${truncateText(question.questionText, 140)}. Reprendre la methode attendue, identifier l'indice utile dans l'enonce et verifier la logique de la reponse avant validation.`,
+                    )
+                    .join("\n")
+                : "1. Reprendre une methode simple d'analyse du probleme avant de choisir une action.\n2. Verifier les hypotheses techniques et les contraintes avant de valider une reponse.",
+            "",
+            "## Plan d'entrainement",
+            "1. Revoir un concept cle du parcours puis reformuler la bonne methode en une phrase.",
+            "2. S'entrainer sur un mini cas pratique en expliquant chaque etape a voix haute.",
+            "3. Noter les erreurs a eviter et les verifier avant la prochaine evaluation.",
+        ].join("\n")
+        : [
+            "## Key areas to strengthen",
+            weakCompetencies.length > 0
+                ? weakCompetencies
+                    .map((competency) =>
+                        `- **${competency.competencyName}**: revisit the fundamentals and practice realistic scenarios around this skill.`,
+                    )
+                    .join("\n")
+                : "- Review the track fundamentals and practice on simple real-world scenarios.",
+            "",
+            "## Likely mistakes to correct",
+            weakQuestions.length > 0
+                ? weakQuestions
+                    .map((question, index) =>
+                        `${index + 1}. **${question.competencyName}**: ${truncateText(question.questionText, 140)}. Rebuild the expected method, identify the useful signal in the prompt, and verify the reasoning before validating the answer.`,
+                    )
+                    .join("\n")
+                : "1. Rebuild a simple analysis method before choosing an action.\n2. Check the technical assumptions and constraints before confirming the answer.",
+            "",
+            "## Practice plan",
+            "1. Review one key concept and restate the correct method in one sentence.",
+            "2. Practice on a short scenario while explaining each step out loud.",
+            "3. Write down the mistakes to avoid and check them before the next assessment.",
+        ].join("\n");
+
+    return {
+        title,
+        description,
+        markdown,
+        estimatedDurationSeconds: 240,
+    };
+};
+
 const getLastQuizForUserJob = async (userJobId: string) => {
     const lastUserQuiz = await prisma.userQuiz.findFirst({
         where: {userJobId, status: UserQuizStatus.COMPLETED},
@@ -283,9 +354,14 @@ export const generateMarkdownArticleForLastQuiz = async (
     const resolvedLang = await resolveArticleLanguage(userId, lang);
     const {systemPrompt, userPrompt} = getArticlePromptUserSide(quizContext, resolvedLang);
 
-    const article = await callAIForArticle(systemPrompt, userPrompt);
+    let article = await callAIForArticle(systemPrompt, userPrompt);
     if (!article) {
-        return null;
+        console.warn("[post-quiz-article] falling back to template article", {
+            userJobId,
+            userId,
+            lang: resolvedLang,
+        });
+        article = buildFallbackArticle(quizContext, resolvedLang);
     }
 
     const createdResource = await saveLearningResourceFromArticle(

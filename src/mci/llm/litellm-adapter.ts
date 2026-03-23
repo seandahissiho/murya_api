@@ -29,6 +29,10 @@ const DEFAULT_EMBED_MODEL = process.env.LITELLM_EMBED_MODEL
 const LLM_TIMEOUT_MS = Number.parseInt(process.env.LLM_TIMEOUT_MS ?? "30000", 10);
 const LLM_MAX_RETRIES = Number.parseInt(process.env.LLM_MAX_RETRIES ?? "3", 10);
 const LLM_RETRY_BASE_DELAY_MS = Number.parseInt(process.env.LLM_RETRY_BASE_DELAY_MS ?? "1000", 10);
+const LLM_STRUCTURED_OUTPUT_ATTEMPTS = Number.parseInt(
+    process.env.LLM_STRUCTURED_OUTPUT_ATTEMPTS ?? "3",
+    10,
+);
 
 const toMessages = (messages: ChatMessage[]): ChatCompletionMessageParam[] =>
     messages.map((message) => ({
@@ -129,6 +133,25 @@ const isRetryableError = (error: unknown) => {
     ].some((token) => message.includes(token));
 };
 
+const isStructuredOutputError = (error: unknown) => {
+    if (!(error instanceof Error)) {
+        return false;
+    }
+
+    if (error instanceof SyntaxError || error.name === "ZodError") {
+        return true;
+    }
+
+    const message = error.message.toLowerCase();
+    return [
+        "invalid json",
+        "unexpected end of json input",
+        "unterminated string",
+        "empty structured response",
+        "invalid input: expected",
+    ].some((token) => message.includes(token));
+};
+
 const withRetry = async <T>(operationName: string, task: () => Promise<T>): Promise<T> => {
     let lastError: unknown;
 
@@ -151,6 +174,51 @@ const withRetry = async <T>(operationName: string, task: () => Promise<T>): Prom
     throw lastError instanceof Error ? lastError : new Error(`${operationName} failed`);
 };
 
+const shouldUseRawEmbeddingsFallback = (error: unknown) =>
+    error instanceof Error
+    && error.message.toLowerCase().includes("encoding_format")
+    && error.message.toLowerCase().includes("unsupported")
+    && Boolean(resolveBaseUrl());
+
+type EmbeddingsResponseBody = {
+    data?: Array<{
+        embedding?: number[];
+    }>;
+    error?: unknown;
+};
+
+const requestEmbeddingsWithoutSdkDefaults = async (
+    input: string | string[],
+    model: string,
+): Promise<number[][]> => {
+    const baseUrl = resolveBaseUrl();
+    if (!baseUrl) {
+        throw new Error("Cannot use raw embeddings fallback without a configured base URL.");
+    }
+
+    const response = await fetch(`${baseUrl.replace(/\/$/, "")}/embeddings`, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${resolveApiKey()}`,
+        },
+        body: JSON.stringify({
+            model,
+            input,
+        }),
+    });
+
+    const rawBody = await response.text();
+    if (!response.ok) {
+        throw new Error(
+            `Raw embeddings fallback failed with ${response.status}: ${rawBody || response.statusText}`,
+        );
+    }
+
+    const parsed = JSON.parse(rawBody) as EmbeddingsResponseBody;
+    return parsed.data?.map((item) => item.embedding ?? []) ?? [];
+};
+
 export const litellmClient: LlmClient = {
     async chat(messages: ChatMessage[], options: LlmOptions = {}) {
         const completion = await withRetry("chat.completions.create", () =>
@@ -170,37 +238,72 @@ export const litellmClient: LlmClient = {
         schema: ZodSchema<T>,
         options: LlmOptions = {},
     ): Promise<T> {
-        const completion = await withRetry("chat.completions.create(structured)", () =>
-            openai.chat.completions.create({
-                model: resolveChatModel(options.model),
-                messages: toMessages(messages),
-                temperature: options.temperature,
-                max_tokens: options.maxTokens,
-                response_format: {type: "json_object"},
-            }),
-        );
+        let lastError: unknown;
 
-        const raw = extractText(completion.choices[0]?.message?.content)
-            .replace(/^```(?:json)?/i, "")
-            .replace(/```$/i, "")
-            .trim();
+        for (let attempt = 1; attempt <= LLM_STRUCTURED_OUTPUT_ATTEMPTS; attempt += 1) {
+            try {
+                const completion = await withRetry("chat.completions.create(structured)", () =>
+                    openai.chat.completions.create({
+                        model: resolveChatModel(options.model),
+                        messages: toMessages(messages),
+                        temperature: options.temperature,
+                        max_tokens: options.maxTokens,
+                        response_format: {type: "json_object"},
+                    }),
+                );
 
-        if (!raw) {
-            throw new Error("LLM returned an empty structured response");
+                const raw = extractText(completion.choices[0]?.message?.content)
+                    .replace(/^```(?:json)?/i, "")
+                    .replace(/```$/i, "")
+                    .trim();
+
+                if (!raw) {
+                    throw new Error("LLM returned an empty structured response");
+                }
+
+                return schema.parse(JSON.parse(raw));
+            } catch (error) {
+                lastError = error;
+                const shouldRetry = attempt < LLM_STRUCTURED_OUTPUT_ATTEMPTS && isStructuredOutputError(error);
+                if (!shouldRetry) {
+                    throw error;
+                }
+
+                console.warn(
+                    `[litellm] chatStructured invalid output on attempt ${attempt}/${LLM_STRUCTURED_OUTPUT_ATTEMPTS}, retrying`,
+                    error,
+                );
+            }
         }
 
-        return schema.parse(JSON.parse(raw));
+        throw lastError instanceof Error
+            ? lastError
+            : new Error("chatStructured failed");
     },
 
     async embed(text: string, options: {model?: string} = {}) {
-        const response = await withRetry("embeddings.create(single)", () =>
-            openai.embeddings.create({
-                model: resolveEmbedModel(options.model),
-                input: text,
-            }),
-        );
+        const model = resolveEmbedModel(options.model);
 
-        return response.data[0]?.embedding ?? [];
+        try {
+            const response = await withRetry("embeddings.create(single)", () =>
+                openai.embeddings.create({
+                    model,
+                    input: text,
+                }),
+            );
+
+            return response.data[0]?.embedding ?? [];
+        } catch (error) {
+            if (!shouldUseRawEmbeddingsFallback(error)) {
+                throw error;
+            }
+
+            console.warn("[litellm] embeddings.create(single) retrying without SDK-only params", error);
+            const embeddings = await withRetry("embeddings.create(single, raw)", () =>
+                requestEmbeddingsWithoutSdkDefaults(text, model),
+            );
+            return embeddings[0] ?? [];
+        }
     },
 
     async embedBatch(texts: string[], options: {model?: string} = {}) {
@@ -208,13 +311,26 @@ export const litellmClient: LlmClient = {
             return [];
         }
 
-        const response = await withRetry("embeddings.create(batch)", () =>
-            openai.embeddings.create({
-                model: resolveEmbedModel(options.model),
-                input: texts,
-            }),
-        );
+        const model = resolveEmbedModel(options.model);
 
-        return response.data.map((item) => item.embedding);
+        try {
+            const response = await withRetry("embeddings.create(batch)", () =>
+                openai.embeddings.create({
+                    model,
+                    input: texts,
+                }),
+            );
+
+            return response.data.map((item) => item.embedding);
+        } catch (error) {
+            if (!shouldUseRawEmbeddingsFallback(error)) {
+                throw error;
+            }
+
+            console.warn("[litellm] embeddings.create(batch) retrying without SDK-only params", error);
+            return withRetry("embeddings.create(batch, raw)", () =>
+                requestEmbeddingsWithoutSdkDefaults(texts, model),
+            );
+        }
     },
 };

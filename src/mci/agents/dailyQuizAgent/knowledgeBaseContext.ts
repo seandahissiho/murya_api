@@ -7,6 +7,9 @@ import {searchInKB} from "../../kb/searchInKB";
 
 const KB_CHUNK_LIMIT = 3;
 const KB_EXCERPT_LENGTH = 500;
+const ENABLE_SEMANTIC_KB_FALLBACK = (process.env.DAILY_QUIZ_ENABLE_KB_SEMANTIC_SEARCH ?? "false")
+    .trim()
+    .toLowerCase() === "true";
 
 export type DailyQuizKnowledgeBaseScope =
     | {
@@ -80,6 +83,10 @@ async function loadKnowledgeBaseContext(
 
     if (directChunks.length > 0) {
         return formatChunks(directChunks);
+    }
+
+    if (!ENABLE_SEMANTIC_KB_FALLBACK) {
+        return "(Aucun extrait KB spécifique trouvé pour cette compétence.)";
     }
 
     try {

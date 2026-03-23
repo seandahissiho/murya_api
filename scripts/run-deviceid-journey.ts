@@ -43,6 +43,34 @@ type JobPayload = {
     description?: string;
 };
 
+type LearningResourcePayload = {
+    id: string;
+    userJobId?: string | null;
+    scope?: string | null;
+    type?: string | null;
+    source?: string | null;
+    title?: string | null;
+    description?: string | null;
+    metadata?: Record<string, unknown> | null;
+    createdAt?: string | null;
+    updatedAt?: string | null;
+};
+
+type ResourceGenerationStatusPayload = {
+    id: string;
+    status: string;
+    type: string;
+    topic: string;
+    level: string;
+    resourceId?: string;
+    errorCode?: string;
+    errorMessage?: string;
+    refunded?: boolean;
+    wallet?: {
+        diamonds?: number;
+    };
+};
+
 type AuthTokens = {
     access_token: string;
     refresh_token: string;
@@ -178,6 +206,7 @@ const httpJson = async (
     pathname: string,
     init: RequestInit | undefined,
     label: string,
+    responseBodyForLogs?: (body: any) => unknown,
 ) => {
     const url = new URL(pathname, baseUrl).toString();
     const requestHeaders = toHeaderRecord(init?.headers);
@@ -222,7 +251,11 @@ const httpJson = async (
         durationMs,
         url,
         headers: sanitizeForLogs(result.headers),
-        body: sanitizeForLogs(result.body),
+        body: sanitizeForLogs(
+            responseBodyForLogs
+                ? responseBodyForLogs(result.body)
+                : result.body,
+        ),
     });
 
     return result;
@@ -252,6 +285,9 @@ Options:
   --daily-count=5
   --poll-interval-ms=2000
   --poll-timeout-ms=120000
+  --positioning-auto-articles
+  --daily-on-demand-articles
+  --daily-article-level=intermediate
   --log-file=/tmp/murya-device-journey.ndjson
   --skip-sse
   --help
@@ -260,6 +296,8 @@ Notes:
   - Sans --device-id, le script crée un utilisateur frais via un deviceId aléatoire.
   - Sans --job-id ni --job-slug, le script choisit le premier job actif via /api/jobs?query=.
   - Les daily sont complétés avec des doneAt répartis sur plusieurs jours pour contourner proprement le garde-fou "1 daily par jour".
+  - --positioning-auto-articles attend qu'un article post-quiz soit bien persisté après chaque quiz de positionnement.
+  - --daily-on-demand-articles déclenche un article on-demand après chaque daily puis attend sa complétion.
 `);
 };
 
@@ -309,6 +347,279 @@ const summarizeQuiz = (quiz: QuizPayload | null) => {
             }))
             : [],
     };
+};
+
+const getResourceRequestId = (resource: LearningResourcePayload) => {
+    const metadata = resource.metadata;
+    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+        return null;
+    }
+
+    const requestId = metadata.requestId ?? metadata.generationRequestId;
+    return typeof requestId === "string" && requestId.trim()
+        ? requestId
+        : null;
+};
+
+const summarizeResource = (resource: LearningResourcePayload | null) => {
+    if (!resource) {
+        return null;
+    }
+
+    return {
+        id: resource.id,
+        userJobId: resource.userJobId ?? null,
+        scope: resource.scope ?? null,
+        type: resource.type ?? null,
+        source: resource.source ?? null,
+        title: resource.title ?? null,
+        description: resource.description ?? null,
+        requestId: getResourceRequestId(resource),
+        createdAt: resource.createdAt ?? null,
+        updatedAt: resource.updatedAt ?? null,
+    };
+};
+
+const summarizeResourcesListBody = (body: any) => {
+    const resources = Array.isArray(body?.data)
+        ? (body.data as LearningResourcePayload[])
+        : [];
+
+    return {
+        count: resources.length,
+        items: resources.slice(0, 5).map((resource) => summarizeResource(resource)),
+    };
+};
+
+const summarizeGenerationStatus = (status: ResourceGenerationStatusPayload | null) => {
+    if (!status) {
+        return null;
+    }
+
+    return {
+        id: status.id,
+        status: status.status,
+        type: status.type,
+        topic: status.topic,
+        level: status.level,
+        resourceId: status.resourceId ?? null,
+        errorCode: status.errorCode ?? null,
+        errorMessage: status.errorMessage ?? null,
+        refunded: status.refunded ?? null,
+        wallet: status.wallet ?? null,
+    };
+};
+
+const isUserJobAiArticle = (resource: LearningResourcePayload, userJobId: string) =>
+    resource.userJobId === userJobId
+    && resource.type === "ARTICLE"
+    && resource.source === "AI_GENERATED";
+
+const listUserJobResources = async (
+    logger: FlowLogger,
+    baseUrl: string,
+    token: string,
+    userJobId: string,
+    lang: string,
+    label: string,
+) => {
+    const result = await httpJson(
+        logger,
+        baseUrl,
+        `/api/userJobs/${encodeURIComponent(userJobId)}/resources`,
+        {
+            headers: buildHeaders({token, lang}),
+        },
+        label,
+        summarizeResourcesListBody,
+    );
+    ensureStatus(result, [200], label);
+
+    return Array.isArray(result.body?.data)
+        ? (result.body.data as LearningResourcePayload[])
+        : [];
+};
+
+const pollForAutoArticleResource = async (args: {
+    logger: FlowLogger;
+    baseUrl: string;
+    token: string;
+    userJobId: string;
+    lang: string;
+    pollIntervalMs: number;
+    timeoutMs: number;
+    beforeCount: number;
+    label: string;
+}) => {
+    const {logger, baseUrl, token, userJobId, lang, pollIntervalMs, timeoutMs, beforeCount, label} = args;
+    const deadline = Date.now() + timeoutMs;
+    let attempt = 0;
+
+    while (Date.now() <= deadline) {
+        attempt += 1;
+        const resources = await listUserJobResources(
+            logger,
+            baseUrl,
+            token,
+            userJobId,
+            lang,
+            `${label}.resources.attempt_${attempt}`,
+        );
+        const matching = resources.filter((resource) =>
+            isUserJobAiArticle(resource, userJobId) && !getResourceRequestId(resource),
+        );
+
+        if (matching.length > beforeCount) {
+            const resource = matching[0] ?? null;
+            await logger.log("INFO", "resource.auto_article.ready", {
+                label,
+                attempt,
+                observedCount: matching.length,
+                resource: sanitizeForLogs(summarizeResource(resource)),
+            });
+            if (resource) {
+                return resource;
+            }
+        }
+
+        await logger.log("INFO", "resource.auto_article.pending", {
+            label,
+            attempt,
+            beforeCount,
+            observedCount: matching.length,
+        });
+        await sleep(pollIntervalMs);
+    }
+
+    throw new Error(`Timed out waiting for auto-generated article on userJob ${userJobId}`);
+};
+
+const pollForGenerationStatus = async (args: {
+    logger: FlowLogger;
+    baseUrl: string;
+    token: string;
+    requestId: string;
+    pollIntervalMs: number;
+    timeoutMs: number;
+    label: string;
+}) => {
+    const {logger, baseUrl, token, requestId, pollIntervalMs, timeoutMs, label} = args;
+    const deadline = Date.now() + timeoutMs;
+    let attempt = 0;
+
+    while (Date.now() <= deadline) {
+        attempt += 1;
+        const result = await httpJson(
+            logger,
+            baseUrl,
+            `/api/resources/generations/${encodeURIComponent(requestId)}`,
+            {
+                headers: buildHeaders({token}),
+            },
+            `${label}.attempt_${attempt}`,
+            (body) => summarizeGenerationStatus(body as ResourceGenerationStatusPayload),
+        );
+        ensureStatus(result, [200], `${label}.attempt_${attempt}`);
+
+        const status = (result.body ?? null) as ResourceGenerationStatusPayload | null;
+        if (!status) {
+            await logger.log("WARN", "resource.generation_status.empty", {
+                label,
+                attempt,
+                requestId,
+            });
+            await sleep(pollIntervalMs);
+            continue;
+        }
+
+        if (status.status === "COMPLETED") {
+            await logger.log("INFO", "resource.generation_status.completed", {
+                label,
+                attempt,
+                requestId,
+                status: sanitizeForLogs(summarizeGenerationStatus(status)),
+            });
+            return status;
+        }
+
+        if (status.status === "FAILED") {
+            throw new Error(
+                `Resource generation failed for ${requestId}: ${status.errorCode ?? "UNKNOWN"} ${status.errorMessage ?? ""}`.trim(),
+            );
+        }
+
+        await logger.log("INFO", "resource.generation_status.pending", {
+            label,
+            attempt,
+            requestId,
+            status: sanitizeForLogs(summarizeGenerationStatus(status)),
+        });
+        await sleep(pollIntervalMs);
+    }
+
+    throw new Error(`Timed out waiting for generation request ${requestId}`);
+};
+
+const pollForOnDemandArticleResource = async (args: {
+    logger: FlowLogger;
+    baseUrl: string;
+    token: string;
+    userJobId: string;
+    lang: string;
+    requestId: string;
+    pollIntervalMs: number;
+    timeoutMs: number;
+    label: string;
+}) => {
+    const {logger, baseUrl, token, userJobId, lang, requestId, pollIntervalMs, timeoutMs, label} = args;
+    const deadline = Date.now() + timeoutMs;
+    let attempt = 0;
+
+    while (Date.now() <= deadline) {
+        attempt += 1;
+        const resources = await listUserJobResources(
+            logger,
+            baseUrl,
+            token,
+            userJobId,
+            lang,
+            `${label}.resources.attempt_${attempt}`,
+        );
+        const matching = resources.find((resource) =>
+            isUserJobAiArticle(resource, userJobId)
+            && getResourceRequestId(resource) === requestId,
+        );
+
+        if (matching) {
+            await logger.log("INFO", "resource.on_demand_article.ready", {
+                label,
+                attempt,
+                requestId,
+                resource: sanitizeForLogs(summarizeResource(matching)),
+            });
+            return matching;
+        }
+
+        await logger.log("INFO", "resource.on_demand_article.pending", {
+            label,
+            attempt,
+            requestId,
+        });
+        await sleep(pollIntervalMs);
+    }
+
+    throw new Error(`Timed out waiting for on-demand article resource ${requestId}`);
+};
+
+const buildOnDemandArticleTopic = (job: JobPayload, quiz: QuizPayload, index: number) => {
+    const firstQuestion = Array.isArray(quiz.questions) ? quiz.questions[0] : null;
+    const questionText = firstQuestion?.text?.trim();
+    if (questionText) {
+        return questionText.slice(0, 255);
+    }
+
+    const jobTitle = job.title?.trim() || job.slug?.trim() || "parcours Murya";
+    return `Approfondissement daily ${index + 1} pour ${jobTitle}`.slice(0, 255);
 };
 
 const buildDailyDoneAtValues = (dailyCount: number) => {
@@ -574,6 +885,9 @@ const main = async () => {
             "daily-count": {type: "string"},
             "poll-interval-ms": {type: "string"},
             "poll-timeout-ms": {type: "string"},
+            "positioning-auto-articles": {type: "boolean"},
+            "daily-on-demand-articles": {type: "boolean"},
+            "daily-article-level": {type: "string"},
             "log-file": {type: "string"},
             "skip-sse": {type: "boolean"},
             help: {type: "boolean"},
@@ -611,6 +925,9 @@ const main = async () => {
     const baseUrl = values["base-url"] ?? DEFAULT_BASE_URL;
     const timezone = values.timezone ?? "UTC";
     const lang = values.lang ?? "fr";
+    const positioningAutoArticles = values["positioning-auto-articles"] ?? false;
+    const dailyOnDemandArticles = values["daily-on-demand-articles"] ?? false;
+    const dailyArticleLevel = values["daily-article-level"] ?? "intermediate";
 
     await mkdir(path.dirname(logFile), {recursive: true});
     await writeFile(logFile, "", "utf8");
@@ -628,6 +945,9 @@ const main = async () => {
             dailyCount,
             pollIntervalMs,
             pollTimeoutMs,
+            positioningAutoArticles,
+            dailyOnDemandArticles,
+            dailyArticleLevel,
             logFile,
             jobId: values["job-id"] ?? null,
             jobSlug: values["job-slug"] ?? null,
@@ -719,8 +1039,35 @@ const main = async () => {
             "userJob.get_current",
         );
         ensureStatus(currentTrack, [200], "userJob.get_current");
+        const userJobId = currentTrack.body?.data?.id as string | undefined;
+        if (!userJobId) {
+            throw new Error("userJob.get_current did not return a userJob id");
+        }
+
+        await logger.log("INFO", "userJob.current.selected", {
+            userJobId,
+            scope: currentTrack.body?.data?.scope ?? null,
+            status: currentTrack.body?.data?.status ?? null,
+            jobId: currentTrack.body?.data?.jobId ?? null,
+            jobFamilyId: currentTrack.body?.data?.jobFamilyId ?? null,
+        });
 
         for (let index = 0; index < positioningCount; index += 1) {
+            const autoArticleCountBefore = positioningAutoArticles
+                ? (
+                    await listUserJobResources(
+                        logger,
+                        baseUrl,
+                        tokens.access_token,
+                        userJobId,
+                        lang,
+                        `positioning.article_baseline.${index + 1}`,
+                    )
+                ).filter((resource) =>
+                    isUserJobAiArticle(resource, userJobId) && !getResourceRequestId(resource),
+                ).length
+                : 0;
+
             const quiz = await pollForQuiz(
                 logger,
                 baseUrl,
@@ -771,6 +1118,57 @@ const main = async () => {
                 quizId: quiz.id,
                 completion: sanitizeForLogs(completion.body?.data ?? null),
             });
+
+            if (positioningAutoArticles) {
+                const articleStatus = completion.body?.data?.articleEnqueueStatus ?? null;
+                const inlineArticleId = typeof completion.body?.data?.generatedArticle === "string"
+                    ? completion.body.data.generatedArticle
+                    : null;
+
+                await logger.log("INFO", "resource.auto_article.expectation", {
+                    index: index + 1,
+                    quizId: quiz.id,
+                    articleEnqueueStatus: articleStatus,
+                    generatedArticle: inlineArticleId,
+                    autoArticleCountBefore,
+                });
+
+                let resource: LearningResourcePayload | null;
+                if (inlineArticleId) {
+                    resource = (await listUserJobResources(
+                        logger,
+                        baseUrl,
+                        tokens.access_token,
+                        userJobId,
+                        lang,
+                        `positioning.article_inline_verify.${index + 1}`,
+                    )).find((candidate) => candidate.id === inlineArticleId) ?? null;
+
+                    if (!resource) {
+                        throw new Error(
+                            `Inline generated article ${inlineArticleId} was not found in /api/userJobs/${userJobId}/resources`,
+                        );
+                    }
+                } else {
+                    resource = await pollForAutoArticleResource({
+                        logger,
+                        baseUrl,
+                        token: tokens.access_token,
+                        userJobId,
+                        lang,
+                        pollIntervalMs,
+                        timeoutMs: pollTimeoutMs,
+                        beforeCount: autoArticleCountBefore,
+                        label: `positioning.auto_article.${index + 1}`,
+                    });
+                }
+
+                await logger.log("INFO", "resource.auto_article.verified", {
+                    index: index + 1,
+                    quizId: quiz.id,
+                    resource: sanitizeForLogs(summarizeResource(resource)),
+                });
+            }
         }
 
         const dailyDoneAtValues = buildDailyDoneAtValues(dailyCount);
@@ -824,10 +1222,80 @@ const main = async () => {
                 quizId: quiz.id,
                 completion: sanitizeForLogs(completion.body?.data ?? null),
             });
+
+            if (dailyOnDemandArticles) {
+                const topic = buildOnDemandArticleTopic(job, quiz, index);
+                const idempotencyKey = `dj-article-${index + 1}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+
+                const generation = await httpJson(
+                    logger,
+                    baseUrl,
+                    "/api/resources/generate",
+                    {
+                        method: "POST",
+                        headers: {
+                            ...buildHeaders({token: tokens.access_token, lang, json: true}),
+                            "Idempotency-Key": idempotencyKey,
+                        },
+                        body: JSON.stringify({
+                            type: "article",
+                            topic,
+                            level: dailyArticleLevel,
+                        }),
+                    },
+                    `daily.article.generate.${index + 1}`,
+                );
+                ensureStatus(generation, [202], `daily.article.generate.${index + 1}`);
+
+                const requestId = generation.body?.requestId as string | undefined;
+                if (!requestId) {
+                    throw new Error(`daily.article.generate.${index + 1} did not return requestId`);
+                }
+
+                await logger.log("INFO", "resource.on_demand_article.requested", {
+                    index: index + 1,
+                    quizId: quiz.id,
+                    requestId,
+                    topic,
+                    level: dailyArticleLevel,
+                    receipt: sanitizeForLogs(generation.body ?? null),
+                });
+
+                const generationStatus = await pollForGenerationStatus({
+                    logger,
+                    baseUrl,
+                    token: tokens.access_token,
+                    requestId,
+                    pollIntervalMs,
+                    timeoutMs: pollTimeoutMs,
+                    label: `daily.article.status.${index + 1}`,
+                });
+
+                const resource = await pollForOnDemandArticleResource({
+                    logger,
+                    baseUrl,
+                    token: tokens.access_token,
+                    userJobId,
+                    lang,
+                    requestId,
+                    pollIntervalMs,
+                    timeoutMs: pollTimeoutMs,
+                    label: `daily.article.resource.${index + 1}`,
+                });
+
+                await logger.log("INFO", "resource.on_demand_article.verified", {
+                    index: index + 1,
+                    quizId: quiz.id,
+                    requestId,
+                    generationStatus: sanitizeForLogs(summarizeGenerationStatus(generationStatus)),
+                    resource: sanitizeForLogs(summarizeResource(resource)),
+                });
+            }
         }
 
         await logger.log("INFO", "flow.completed", {
             userId,
+            userJobId,
             deviceId,
             job: sanitizeForLogs({
                 id: job.id,

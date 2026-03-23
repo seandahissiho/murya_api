@@ -1,6 +1,8 @@
 import {CompetencyType, JobProgressionLevel, Level, QuizType} from '@prisma/client';
 import {resolveFields} from '../i18n/translate';
 import {prisma} from "../config/db";
+import {MURYA_ERROR} from "../constants/errorCodes";
+import {ServiceError} from "../utils/serviceError";
 
 /**
  * Recherche de jobs avec support multilingue (lang = 'fr' ou 'en').
@@ -657,6 +659,8 @@ type NearDuplicateWarning = {
     similarity: number;
 };
 
+const MIN_DAILY_COMPETENCY_COUNT = 10;
+
 const levenshteinDistance = (a: string, b: string): number => {
     const dp: number[][] = Array.from({length: a.length + 1}, (_, i) =>
         Array.from({length: b.length + 1}, (_, j) => (i === 0 ? j : j === 0 ? i : 0)),
@@ -757,6 +761,42 @@ const pickHighestLevel = (levels: Level[]): Level => {
     }, Level.EASY);
 };
 
+const collectUniqueCompetencySlugs = (payload: JobCompetencyPayload) => {
+    const uniqueSlugs = new Set<string>();
+
+    for (const family of payload.families ?? []) {
+        for (const competency of family.competencies ?? []) {
+            const slug = competency.slug?.trim();
+            if (slug) {
+                uniqueSlugs.add(slug);
+            }
+        }
+
+        for (const subFamily of family.subFamilies ?? []) {
+            for (const competency of subFamily.competencies ?? []) {
+                const slug = competency.slug?.trim();
+                if (slug) {
+                    uniqueSlugs.add(slug);
+                }
+            }
+        }
+    }
+
+    return uniqueSlugs;
+};
+
+const assertMinimumDailyCompetencies = (payload: JobCompetencyPayload) => {
+    const uniqueSlugs = collectUniqueCompetencySlugs(payload);
+
+    if (uniqueSlugs.size < MIN_DAILY_COMPETENCY_COUNT) {
+        throw new ServiceError(
+            `A job must expose at least ${MIN_DAILY_COMPETENCY_COUNT} unique competencies to support daily quiz generation (found: ${uniqueSlugs.size})`,
+            400,
+            MURYA_ERROR.INVALID_REQUEST,
+        );
+    }
+};
+
 export const createJobWithCompetencies = async (payload: any) => {
     const jobSlug = payload.slug;
 
@@ -806,10 +846,16 @@ export const createJobWithCompetencies = async (payload: any) => {
             );
         }
 
-
-        if (payload.families.length != 5) {
-            throw new Error(`A job must be linked to exactly 5 CompetenciesFamily (found: ${payload.families.length})`);
+        const familyCount = payload.families?.length ?? 0;
+        if (familyCount !== 5) {
+            throw new ServiceError(
+                `A job must be linked to exactly 5 CompetenciesFamily (found: ${familyCount})`,
+                400,
+                MURYA_ERROR.INVALID_REQUEST,
+            );
         }
+
+        assertMinimumDailyCompetencies(payload);
 
         const job = await tx.job.upsert({
             where: {slug: jobSlug},

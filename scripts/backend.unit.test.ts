@@ -20,6 +20,7 @@ const modulesControllers = require("../src/controllers/modules.controllers") as 
 const rewardsService = require("../src/services/rewards.services") as typeof import("../src/services/rewards.services");
 const resourceGenerationService = require("../src/services/resource_generation.service") as typeof import("../src/services/resource_generation.service");
 const userJobsService = require("../src/services/user_jobs.services") as typeof import("../src/services/user_jobs.services");
+const jobsService = require("../src/services/jobs.services") as typeof import("../src/services/jobs.services");
 const articleService = require("../src/services/generateMarkdownArticleForLastQuiz") as typeof import("../src/services/generateMarkdownArticleForLastQuiz");
 const onDemandGenerationService = require("../src/services/on_demand_generation.service") as typeof import("../src/services/on_demand_generation.service");
 const moduleService = require("../src/services/modules.services") as typeof import("../src/services/modules.services");
@@ -1898,5 +1899,56 @@ test("generateVideoAssets overlaps independent stages and uploads assets concurr
         } else {
             process.env.MCI_MEDIA_SEGMENT_CONCURRENCY = previousConcurrency;
         }
+    }
+});
+
+test("createJobWithCompetencies rejects payloads with fewer than 10 unique competencies", async () => {
+    const sparseCompetencies = [
+        {name: "SQL Modeling", slug: "sql-modeling"},
+        {name: "Cloud Security", slug: "cloud-security"},
+        {name: "Data Viz", slug: "data-viz"},
+        {name: "ETL Design", slug: "etl-design"},
+        {name: "Stakeholder Writing", slug: "stakeholder-writing"},
+    ];
+
+    const sparsePayload = {
+        jobTitle: "Sparse Track",
+        slug: "sparse-track",
+        jobDescription: "A track with too few competencies for daily quizzes",
+        families: Array.from({length: 5}, (_, index) => ({
+            name: `Family ${index + 1}`,
+            slug: `family-${index + 1}`,
+            competencies: [
+                {
+                    name: sparseCompetencies[index].name,
+                    slug: sparseCompetencies[index].slug,
+                    kind: "savoirfaire",
+                    acquisitionLevel: "facile",
+                },
+            ],
+            subFamilies: [],
+        })),
+    };
+
+    const restores = [
+        patch(db.prisma, "$transaction", async (callback: (tx: any) => Promise<unknown>) =>
+            callback({
+                competency: {
+                    findMany: async () => [],
+                },
+            })),
+    ];
+
+    try {
+        await assert.rejects(
+            () => jobsService.createJobWithCompetencies(sparsePayload),
+            (err: unknown) =>
+                err instanceof serviceErrorUtils.ServiceError
+                && err.status === 400
+                && err.code === MURYA_ERROR.INVALID_REQUEST
+                && err.message.includes("at least 10 unique competencies"),
+        );
+    } finally {
+        restoreAll(restores);
     }
 });

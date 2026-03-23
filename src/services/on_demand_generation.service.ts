@@ -237,6 +237,50 @@ const buildUserPrompt = async (
     ].join("\n");
 };
 
+const buildFallbackArticleOutput = (request: GenerationRequestContext): ArticleOutput => {
+    const isFrench = normalizeLangCode(request.lang).startsWith("fr");
+    const trackLabel = getTrackLabel(request);
+
+    return {
+        title: isFrench
+            ? `Guide pratique - ${request.topic}`
+            : `Practical guide - ${request.topic}`,
+        description: isFrench
+            ? `Ressource de secours pour progresser sur ${request.topic} dans le parcours ${trackLabel}.`
+            : `Fallback resource to improve on ${request.topic} within the ${trackLabel} track.`,
+        markdown: isFrench
+            ? [
+                `## Objectif`,
+                `Comprendre ${request.topic} dans le contexte du parcours ${trackLabel}, avec un niveau ${request.level}.`,
+                "",
+                "## Points cles",
+                `- Revoir les notions de base reliees a ${request.topic}.`,
+                "- Identifier les etapes de mise en oeuvre les plus concretes.",
+                "- Verifier les erreurs frequentes et les points de controle.",
+                "",
+                "## Mise en pratique",
+                "1. Reformuler le concept principal avec ses propres mots.",
+                "2. Tester un cas simple puis un cas plus realiste.",
+                "3. Noter ce qu'il faut verifier avant de reproduire la methode.",
+            ].join("\n")
+            : [
+                "## Goal",
+                `Understand ${request.topic} within the ${trackLabel} track at a ${request.level} level.`,
+                "",
+                "## Key points",
+                `- Review the core concepts related to ${request.topic}.`,
+                "- Identify the most practical execution steps.",
+                "- Check the common mistakes and the validation checkpoints.",
+                "",
+                "## Practice",
+                "1. Restate the main concept in your own words.",
+                "2. Try a simple case and then a more realistic one.",
+                "3. Write down what must be checked before repeating the method.",
+            ].join("\n"),
+        estimatedDurationSeconds: 240,
+    };
+};
+
 const generateStructuredContent = async <T>({
     type,
     request,
@@ -688,12 +732,18 @@ export const handleOnDemandArticleGeneration = async (job: OnDemandMciJob): Prom
         return existingEvent;
     }
 
-    const output = await generateStructuredContent<ArticleOutput>({
-        type: "article",
-        request,
-        schema: articleOutputSchema,
-        maxTokens: 2200,
-    });
+    let output: ArticleOutput;
+    try {
+        output = await generateStructuredContent<ArticleOutput>({
+            type: "article",
+            request,
+            schema: articleOutputSchema,
+            maxTokens: 2200,
+        });
+    } catch (error) {
+        console.warn("[resource-generation] using fallback on-demand article output", error);
+        output = buildFallbackArticleOutput(request);
+    }
 
     const resource = await createLearningResourceForRequest({
         request,

@@ -25,7 +25,7 @@ const restoreAll = (restores: RestoreFn[]) => {
     }
 };
 
-const extractDailyPromptPayload = (messages: Array<{role: string; content: string}>) => {
+const extractDailyQuestionPromptPayload = (messages: Array<{role: string; content: string}>) => {
     const userMessage = messages.find((message) => message.role === "user")?.content ?? "";
     const match = userMessage.match(/PROMPT_CONTEXT_JSON_START\n([\s\S]*?)\nPROMPT_CONTEXT_JSON_END/);
     if (!match) {
@@ -35,23 +35,21 @@ const extractDailyPromptPayload = (messages: Array<{role: string; content: strin
     return JSON.parse(match[1]) as {
         quizScope: {title: string};
         languageCode: string;
-        targets: Array<{
+        target: {
             competencySlug: string;
             competencyName: string;
             recommendedDifficulty?: string;
-        }>;
+        };
     };
 };
 
-const buildDailyQuizFromPrompt = (messages: Array<{role: string; content: string}>) => {
-    const payload = extractDailyPromptPayload(messages);
+const buildDailyQuestionFromPrompt = (messages: Array<{role: string; content: string}>) => {
+    const payload = extractDailyQuestionPromptPayload(messages);
+    const target = payload.target;
 
     return {
-        title: `${payload.quizScope.title} Daily quiz`,
-        description: `${payload.languageCode} adaptive daily quiz`,
-        level: "MEDIUM",
-        questions: payload.targets.map((target, index) => ({
-            text: `${target.competencyName} question ${index + 1}`,
+        question: {
+            text: `${target.competencyName} question`,
             competencySlug: target.competencySlug,
             type: "single_choice",
             difficulty: target.recommendedDifficulty ?? "MEDIUM",
@@ -59,23 +57,23 @@ const buildDailyQuizFromPrompt = (messages: Array<{role: string; content: string
             points: 1,
             responses: [
                 {
-                    text: `${target.competencyName} correct ${index + 1}`,
+                    text: `${target.competencyName} correct`,
                     isCorrect: true,
                 },
                 {
-                    text: `${target.competencyName} wrong A ${index + 1}`,
+                    text: `${target.competencyName} wrong A`,
                     isCorrect: false,
                 },
                 {
-                    text: `${target.competencyName} wrong B ${index + 1}`,
+                    text: `${target.competencyName} wrong B`,
                     isCorrect: false,
                 },
                 {
-                    text: `${target.competencyName} wrong C ${index + 1}`,
+                    text: `${target.competencyName} wrong C`,
                     isCorrect: false,
                 },
             ],
-        })),
+        },
     };
 };
 
@@ -248,7 +246,7 @@ test("dailyQuizAgent generates a valid QuizOutput", async () => {
             get: async (_scope: unknown, target: {competencySlug: string}) => `KB ${target.competencySlug}`,
         })),
         patch(litellmModule.litellmClient, "chatStructured", async (messages: Array<{role: string; content: string}>) =>
-            buildDailyQuizFromPrompt(messages),
+            buildDailyQuestionFromPrompt(messages),
         ),
     ];
 
@@ -280,14 +278,14 @@ test("dailyQuizAgent retries after an invalid LLM response and then succeeds", a
                 throw new Error("LLM returned invalid JSON");
             }
 
-            return buildDailyQuizFromPrompt(messages);
+            return buildDailyQuestionFromPrompt(messages);
         }),
     ];
 
     try {
         const result = await dailyQuizAgentModule.generateDailyQuizFromContext(createGenerationContext() as any);
 
-        assert.equal(callCount, 2);
+        assert.equal(callCount, 11);
         assert.equal(result.questions.length, 10);
     } finally {
         restoreAll(restores);
@@ -300,23 +298,18 @@ test("dailyQuizAgent fails cleanly when competency slugs are out of scope or ans
             get: async () => "KB",
         })),
         patch(litellmModule.litellmClient, "chatStructured", async (messages: Array<{role: string; content: string}>) => {
-            const valid = buildDailyQuizFromPrompt(messages);
+            const valid = buildDailyQuestionFromPrompt(messages);
             return {
-                ...valid,
-                questions: valid.questions.map((question: any, index: number) => (
-                    index === 0
-                        ? {
-                            ...question,
-                            competencySlug: "out_of_scope_slug",
-                            responses: [
-                                {text: "Bad correct 1", isCorrect: true},
-                                {text: "Bad correct 2", isCorrect: true},
-                                {text: "Bad wrong 1", isCorrect: false},
-                                {text: "Bad wrong 2", isCorrect: false},
-                            ],
-                        }
-                        : question
-                )),
+                question: {
+                    ...valid.question,
+                    competencySlug: "out_of_scope_slug",
+                    responses: [
+                        {text: "Bad correct 1", isCorrect: true},
+                        {text: "Bad correct 2", isCorrect: true},
+                        {text: "Bad wrong 1", isCorrect: false},
+                        {text: "Bad wrong 2", isCorrect: false},
+                    ],
+                },
             };
         }),
     ];

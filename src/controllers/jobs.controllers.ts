@@ -3,6 +3,7 @@ import * as jobService from "../services/jobs.services";
 import {getSingleParam, sendResponse} from "../utils/helpers";
 import {detectLanguage} from "../middlewares/i18n";
 import {MURYA_ERROR} from "../constants/errorCodes";
+import {sendHandledError} from "../utils/serviceError";
 
 
 export const searchJobs = async (req: Request, res: Response, next: NextFunction) => {
@@ -126,10 +127,7 @@ export const createJobWithCompetencies = async (req: Request, res: Response, nex
         const job = await jobService.createJobWithCompetencies(payload);
         return sendResponse(res, 201, {data: job});
     } catch (err) {
-        console.error('createJobWithCompetencies error:', err);
-        return sendResponse(res, 500, {
-            code: MURYA_ERROR.INTERNAL_ERROR,
-        });
+        return sendHandledError(res, err, 'createJobWithCompetencies error:');
     }
 };
 
