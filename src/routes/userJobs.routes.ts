@@ -27,10 +27,10 @@ router.get('/:userJobId/competenciesProfile', authenticateToken, jobControllers.
 router.get('/:userJobId/previewCompetencyProfile', authenticateToken, jobControllers.previewCompetencyProfile);
 // '/userJobs/$userJobId/competency_families/$cfId/'
 router.get('/:userJobId/competency_families/:cfId/', authenticateToken, jobControllers.getCompetencyFamilyDetailsForUserJob);
-// getUserJob
-router.get('/:jobId', authenticateToken, jobControllers.getUserJob);
 // generateMarkdownArticleForLastQuiz2
 router.post('/generateArticle/:userJobId', authenticateToken, jobControllers.generateMarkdownArticleForLastQuiz2);
+// getUserJob
+router.get('/:jobId', authenticateToken, jobControllers.getUserJob);
 
 
 export default router;

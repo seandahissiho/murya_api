@@ -1,4 +1,7 @@
 import {prisma} from '../config/db';
+import {loadAnalyticsActorContext} from "../analytics/context";
+import {ServerEventName} from "../analytics/events";
+import {captureServerEvent} from "../analytics/service";
 import {trackEvent} from './quests.services';
 import {getTranslationsMap} from '../i18n/translate';
 import {MURYA_ERROR} from "../constants/errorCodes";
@@ -113,6 +116,16 @@ export const collectResource = async (
     });
 
     await trackEvent(userJob.id, 'RESOURCE_COLLECTED', {resourceId}, timezone, userId);
+    captureServerEvent(
+        ServerEventName.resourceCollected,
+        await loadAnalyticsActorContext(userId),
+        {
+            job_family_id: updated.jobFamilyId ?? null,
+            job_id: updated.jobId ?? null,
+            resource_id: updated.id,
+            user_job_id: updated.userJobId ?? null,
+        },
+    );
 
     if (!lang) {
         return updated;
@@ -205,6 +218,11 @@ export const markResourceRead = async (
         userId,
     );
 
+    const existingUserState = await prisma.userLearningResource.findUnique({
+        where: {userId_resourceId: {userId, resourceId}},
+        select: {openedAt: true, readAt: true},
+    });
+    const wasReadBefore = !!existingUserState?.readAt;
     const now = new Date();
     const updateData: Record<string, unknown> = {
         lastViewedAt: now,
@@ -240,6 +258,18 @@ export const markResourceRead = async (
     }
 
     await trackEvent(userJobId, 'RESOURCE_READ', {resourceId}, timezone, userId);
+    if (!wasReadBefore) {
+        captureServerEvent(
+            ServerEventName.resourceMarkedRead,
+            await loadAnalyticsActorContext(userId),
+            {
+                job_family_id: resource.jobFamilyId ?? null,
+                job_id: resource.jobId ?? null,
+                resource_id: resource.id,
+                user_job_id: resource.userJobId ?? userJobId,
+            },
+        );
+    }
 
     const localized = await attachTranslations(resource, lang);
 
@@ -269,6 +299,10 @@ export const likeResource = async (
         userId,
     );
 
+    const previousUserState = await prisma.userLearningResource.findUnique({
+        where: {userId_resourceId: {userId, resourceId}},
+        select: {isLikedAt: true},
+    });
     const now = new Date();
     const likedAt = like ? now : null;
     const upserted = await prisma.userLearningResource.upsert({
@@ -285,6 +319,18 @@ export const likeResource = async (
 
     if (like) {
         await trackEvent(userJobId, 'RESOURCE_LIKED', {resourceId}, timezone, userId);
+        if (!previousUserState?.isLikedAt) {
+            captureServerEvent(
+                ServerEventName.resourceLiked,
+                await loadAnalyticsActorContext(userId),
+                {
+                    job_family_id: resource.jobFamilyId ?? null,
+                    job_id: resource.jobId ?? null,
+                    resource_id: resource.id,
+                    user_job_id: resource.userJobId ?? userJobId,
+                },
+            );
+        }
     } else {
         await trackEvent(userJobId, 'RESOURCE_UNLIKED', {resourceId}, timezone, userId);
     }

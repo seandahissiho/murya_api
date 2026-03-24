@@ -5,6 +5,9 @@ import {getSingleParam, sendResponse} from "../utils/helpers";
 import {ServiceError} from "../utils/serviceError";
 import {detectLanguage} from "../middlewares/i18n";
 import {MURYA_ERROR} from "../constants/errorCodes";
+import {buildAnalyticsActorContextFromRequest} from "../analytics/context";
+import {captureServerEvent} from "../analytics/service";
+import {ServerEventName} from "../analytics/events";
 
 const handleError = (res: Response, err: unknown, fallback: string) => {
     if (err instanceof ServiceError) {
@@ -93,6 +96,17 @@ export const purchaseReward = async (req: Request, res: Response, next: NextFunc
             idempotencyKey ?? "",
             lang,
         );
+        if (!result.idempotent) {
+            captureServerEvent(
+                ServerEventName.rewardPurchaseCompleted,
+                buildAnalyticsActorContextFromRequest(req.user),
+                {
+                    lang,
+                    request_id: req.requestId ?? null,
+                    reward_id: result.purchase.reward?.id ?? rewardId,
+                },
+            );
+        }
         const status = result.idempotent ? 200 : 201;
         return sendResponse(res, status, {
             purchase: result.purchase,

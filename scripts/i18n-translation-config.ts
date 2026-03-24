@@ -68,13 +68,33 @@ export const TRANSLATION_GAPS: TranslationGap[] = [
         reason: "Current role labels act as system labels. Add them explicitly if they become localized UI copy.",
     },
     {
+        entity: "KBDocument",
+        category: "excluded",
+        reason: "Knowledge-base document titles are internal grounding assets for LLM flows and are not currently localized user-facing copy.",
+    },
+    {
+        entity: "KBChunk",
+        category: "excluded",
+        reason: "Knowledge-base chunks are internal grounding snippets used by AI pipelines and are not displayed directly as localized UI content.",
+    },
+    {
+        entity: "PositioningQuestion",
+        category: "excluded",
+        reason: "The persisted positioning question bank is an internal generation cache; user-facing positioning quizzes are served from QuizQuestion records instead.",
+    },
+    {
+        entity: "PositioningResponse",
+        category: "excluded",
+        reason: "The persisted positioning response bank is an internal generation cache; user-facing quiz answers are served from QuizResponse records instead.",
+    },
+    {
         entity: "Country",
-        category: "requires-schema-change",
-        reason: "The primary key is isoCode, but Translation.entityId currently only accepts UUID values.",
+        category: "excluded",
+        reason: "Country labels are not currently served as localized end-user copy; the product relies on ISO country codes in existing flows.",
     },
     {
         entity: "Language",
-        category: "requires-schema-change",
-        reason: "The primary key is code, but Translation.entityId currently only accepts UUID values.",
+        category: "excluded",
+        reason: "Language labels are not currently surfaced as localized end-user copy; active product flows only validate and store language codes.",
     },
 ];

@@ -8,6 +8,7 @@ import {permissions_action, permissions_entity} from "@prisma/client";
 import {sendResponse} from "./helpers";
 import {MURYA_ERROR} from "../constants/errorCodes";
 import {ServiceError} from "./serviceError";
+import {buildAnalyticsAuthContract} from "../analytics/auth";
 
 type JwtActorPayload = {
     userId?: string;
@@ -83,6 +84,9 @@ export const authenticateToken = async (
                 where: {id: userId},
                 select: {
                     id: true,
+                    email: true,
+                    phone: true,
+                    deviceId: true,
                     roleId: true,
                     isAdmin: true,
                     isActive: true,
@@ -119,17 +123,27 @@ export const authenticateToken = async (
                 });
             }
 
-            //  || user.role.permissions.length === 0
-            if (!user.role.permissions) {
+            if (!Array.isArray(user.role.permissions)) {
                 return sendResponse(res, 403, {
                     code: MURYA_ERROR.FORBIDDEN,
                 });
             }
 
+            const authContract = buildAnalyticsAuthContract({
+                email: user.email,
+                phone: user.phone,
+                deviceId: user.deviceId,
+            });
+
             req.user = {
+                authMode: authContract.authMode,
+                deviceId: user.deviceId,
+                email: user.email,
+                isTempAccount: authContract.isTempAccount,
                 userId: user.id,
                 userRole: user.role.id,
                 isAdmin: user.isAdmin,
+                phone: user.phone,
                 preferredLangCode: user.preferredLangCode,
                 companyIds: user.companies.map((membership) => membership.companyId),
                 permissions: buildActorPermissions(user.role.permissions),
@@ -160,6 +174,11 @@ export const checkPermissions = (
 
         try {
             if (actor.isAdmin) return next();
+            if (!Array.isArray(actor.permissions) || actor.permissions.length === 0) {
+                return sendResponse(res, 403, {
+                    code: MURYA_ERROR.FORBIDDEN,
+                });
+            }
 
             const userPermissions = actor.permissions.reduce(
                 (acc, {entity, action}) => {

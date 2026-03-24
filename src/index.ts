@@ -3,6 +3,7 @@ import express from 'express';
 import bodyParser from "body-parser";
 import morgan from "morgan";
 import cors from "cors";
+import {randomUUID} from "node:crypto";
 import router from "./routes/index.routes";
 import path from "path";
 // import {parseDateStrings} from "./utils/parseDateStrings";
@@ -12,6 +13,7 @@ import {startMciWorker} from "./mci/workers/mci.worker";
 import {realtimeBus} from "./realtime/realtimeBus";
 import {startAuditLogWorker} from "./services/audit_log.worker";
 import {auditLogMiddleware} from "./middlewares/auditLog";
+import {getAnalyticsService} from "./analytics/service";
 
 const app = express();
 const port = Number.parseInt(process.env.PORT ?? "8080", 10);
@@ -23,6 +25,13 @@ const runHttp = parseBoolean(process.env.RUN_HTTP, true);
 const runWorkers = parseBoolean(process.env.RUN_WORKERS, true);
 
 app.use(express.json());
+
+app.use((req, res, next) => {
+    const incomingRequestId = req.header("x-request-id")?.trim();
+    req.requestId = incomingRequestId || randomUUID();
+    res.setHeader("x-request-id", req.requestId);
+    next();
+});
 
 app.use((req, res, next) => {
     console.log(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl}`);
@@ -86,6 +95,21 @@ const start = async () => {
         process.exit(1);
     }
 };
+
+const handleShutdown = async () => {
+    try {
+        await getAnalyticsService().shutdown();
+    } finally {
+        process.exit(0);
+    }
+};
+
+process.once("SIGINT", () => {
+    void handleShutdown();
+});
+process.once("SIGTERM", () => {
+    void handleShutdown();
+});
 
 void start();
 

@@ -79,6 +79,15 @@ export const createRealIntegrationContext = async (
     const language = await prisma.language.findFirst({
         orderBy: {code: "asc"},
         select: {code: true},
+    }) ?? await prisma.language.upsert({
+        where: {code: "fr"},
+        update: {},
+        create: {
+            code: "fr",
+            name: "Francais",
+            isDefault: true,
+        },
+        select: {code: true},
     });
 
     return {

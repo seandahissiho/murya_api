@@ -281,7 +281,7 @@ const ensureSeedUser = async (
     const existing = await prisma.user.findUnique({
         where: {email},
     });
-    const user = existing ?? await register(email, undefined, undefined, password);
+    const user = existing ?? (await register(email, undefined, undefined, password)).user;
 
     if (user.firstname !== firstname || user.lastname !== lastname || user.avatarUrl !== avatarUrl) {
         return prisma.user.update({

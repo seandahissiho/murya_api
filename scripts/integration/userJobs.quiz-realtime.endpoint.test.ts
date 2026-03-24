@@ -60,6 +60,22 @@ const extractDailyPromptPayload = (messages: Array<{role: string; content: strin
     };
 };
 
+const extractSingleDailyPromptPayload = (messages: Array<{role: string; content: string}>) => {
+    const userMessage = messages.find((message) => message.role === "user")?.content ?? "";
+    const match = userMessage.match(/PROMPT_CONTEXT_JSON_START\n([\s\S]*?)\nPROMPT_CONTEXT_JSON_END/);
+    if (!match) {
+        throw new Error("Single daily question prompt payload not found");
+    }
+
+    return JSON.parse(match[1]) as {
+        target: {
+            competencySlug: string;
+            competencyName: string;
+            recommendedDifficulty?: string;
+        };
+    };
+};
+
 const buildDailyQuizFromPrompt = (messages: Array<{role: string; content: string}>) => {
     const payload = extractDailyPromptPayload(messages);
 
@@ -96,6 +112,40 @@ const buildDailyQuizFromPrompt = (messages: Array<{role: string; content: string
     };
 };
 
+const buildSingleDailyQuestionFromPrompt = (messages: Array<{role: string; content: string}>) => {
+    const payload = extractSingleDailyPromptPayload(messages);
+    const target = payload.target;
+
+    return {
+        question: {
+            text: `${target.competencyName} question`,
+            competencySlug: target.competencySlug,
+            type: "single_choice",
+            difficulty: target.recommendedDifficulty ?? "MEDIUM",
+            timeLimitInSeconds: 30,
+            points: 1,
+            responses: [
+                {
+                    text: `${target.competencyName} correct`,
+                    isCorrect: true,
+                },
+                {
+                    text: `${target.competencyName} wrong A`,
+                    isCorrect: false,
+                },
+                {
+                    text: `${target.competencyName} wrong B`,
+                    isCorrect: false,
+                },
+                {
+                    text: `${target.competencyName} wrong C`,
+                    isCorrect: false,
+                },
+            ],
+        },
+    };
+};
+
 const processJobsUntil = async (
     predicate: () => Promise<boolean>,
     maxJobs = 8,
@@ -127,6 +177,9 @@ before(async () => {
         patch(litellmClient, "chatStructured", async (messages: Array<{role: string; content: string}>, schema: unknown) => {
             if (schema === quizOutputSchema) {
                 return buildDailyQuizFromPrompt(messages);
+            }
+            if ((messages.find((message) => message.role === "user")?.content ?? "").includes("PROMPT_CONTEXT_JSON_START")) {
+                return buildSingleDailyQuestionFromPrompt(messages);
             }
 
             return {

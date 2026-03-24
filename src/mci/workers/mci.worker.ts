@@ -1,4 +1,6 @@
 import {popMciJob, publishRedisRealtimeEvent, type MciJob} from "../../config/redis";
+import {JobEventName} from "../../analytics/events";
+import {captureJobEvent} from "../../analytics/service";
 import {failResourceGenerationRequest, toPublicResourceGenerationType} from "../../services/resource_generation.service";
 import {handleArticleGeneration} from "./article.handler";
 import {handlePodcastGeneration} from "./podcast.handler";
@@ -7,6 +9,7 @@ import {handleRiasecFeedback} from "./riasec.handler";
 import {handleVideoGeneration} from "./video.handler";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const readStringField = (value: unknown): string | null => typeof value === "string" ? value : null;
 
 export const processMciJob = async (job: MciJob): Promise<MciHandlerEvent> => {
     let completionEvent: MciHandlerEvent = null;
@@ -31,8 +34,20 @@ export const processMciJob = async (job: MciJob): Promise<MciHandlerEvent> => {
                 console.warn("[mci-worker] unknown job type", job);
         }
     } catch (error) {
+        const message = error instanceof Error ? error.message : "Unknown worker error";
+        captureJobEvent(
+            JobEventName.mciGenerationFailed,
+            {
+                error_message: message,
+                job_id: job.jobId ?? null,
+                job_type: job.type,
+                request_id: job.mode === "on_demand" ? job.requestId : null,
+                status: "failed",
+                user_id: job.userId,
+                user_job_id: job.userJobId ?? null,
+            },
+        );
         if (job.mode === "on_demand") {
-            const message = error instanceof Error ? error.message : "Unknown worker error";
             const failed = await failResourceGenerationRequest(job.requestId, {
                 errorCode: "WORKER_FAILED",
                 errorMessage: message,
@@ -54,6 +69,19 @@ export const processMciJob = async (job: MciJob): Promise<MciHandlerEvent> => {
     }
 
     if (completionEvent) {
+        const payload = completionEvent.payload as Record<string, unknown>;
+        captureJobEvent(
+            JobEventName.mciGenerationCompleted,
+            {
+                job_id: job.jobId ?? readStringField(payload.jobId),
+                job_type: job.type,
+                request_id: (job.mode === "on_demand" ? job.requestId : null) ?? readStringField(payload.requestId),
+                resource_id: readStringField(payload.resourceId),
+                status: completionEvent.eventType,
+                user_id: job.userId,
+                user_job_id: job.userJobId ?? readStringField(payload.userJobId),
+            },
+        );
         await publishRedisRealtimeEvent({
             userId: job.userId,
             eventType: completionEvent.eventType,

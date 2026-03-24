@@ -12,6 +12,9 @@ import {MURYA_ERROR} from "../constants/errorCodes";
 import {realtimeBus} from "../realtime/realtimeBus";
 import {applyDiamondsLedgerDelta, getDiamondsBalance} from "../utils/currencyLedger";
 import {ServiceError} from "../utils/serviceError";
+import {loadAnalyticsActorContext} from "../analytics/context";
+import {captureServerEvent} from "../analytics/service";
+import {ServerEventName} from "../analytics/events";
 
 const RESOURCE_GENERATION_TRANSACTION_RETRIES = 3;
 
@@ -392,6 +395,17 @@ export const requestResourceGeneration = async (
 
         return buildGenerationReceipt(failed.request, failed.wallet);
     }
+
+    captureServerEvent(
+        ServerEventName.resourceGenerationRequested,
+        await loadAnalyticsActorContext(userId),
+        {
+            lang,
+            request_id: result.request.id,
+            status: result.request.status,
+            user_job_id: result.request.userJobId,
+        },
+    );
 
     return buildGenerationReceipt(result.request, result.wallet);
 };

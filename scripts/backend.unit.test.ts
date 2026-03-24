@@ -341,6 +341,11 @@ test("authenticateToken hydrates req.user from the database record", async () =>
         assert.equal(nextSpy.called, 1);
         assert.equal(captured.statusCode, undefined);
         assert.deepEqual(req.user, {
+            authMode: "device_only",
+            deviceId: undefined,
+            email: undefined,
+            phone: undefined,
+            isTempAccount: false,
             userId: "user-1",
             userRole: "role-1",
             isAdmin: false,
@@ -881,7 +886,7 @@ test("purchaseReward rejects purchases when the reward is out of stock", async (
     }
 });
 
-test("purchaseReward queues external fulfillment and returns a FULFILLING purchase", async () => {
+test("purchaseReward rejects external fulfillment while the queue worker is unavailable", async () => {
     const logs: unknown[][] = [];
     const restores = [
         patch(console, "log", ((...args: unknown[]) => {
@@ -923,33 +928,21 @@ test("purchaseReward queues external fulfillment and returns a FULFILLING purcha
     ];
 
     try {
-        const result = await rewardsService.purchaseReward(
-            "user-1",
-            "reward-1",
-            1,
-            "idem-external",
-            "fr",
-        );
-
-        assert.deepEqual(result, {
-            purchase: {
-                id: "purchase-2",
-                status: RewardPurchaseStatus.FULFILLING,
-                totalCostDiamonds: 30,
-                voucherCode: null,
-                voucherLink: null,
-                reward: {id: "reward-1", title: "Reward title"},
+        await assert.rejects(
+            () => rewardsService.purchaseReward(
+                "user-1",
+                "reward-1",
+                1,
+                "idem-external",
+                "fr",
+            ),
+            (err: any) => {
+                assert.equal(err?.status, 409);
+                assert.equal(err?.code, "CONFLICT");
+                return true;
             },
-            wallet: {diamonds: 70},
-            idempotent: false,
-        });
-        assert.equal(logs.length, 1);
-        assert.equal(logs[0][0], "Queue external reward fulfillment");
-        assert.deepEqual(logs[0][1], {
-            purchaseId: "purchase-2",
-            providerKey: "provider-1",
-            externalProductId: "ext-1",
-        });
+        );
+        assert.equal(logs.length, 0);
     } finally {
         restoreAll(restores);
     }

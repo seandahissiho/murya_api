@@ -1,13 +1,13 @@
 import checkValidationResult, {authenticateToken} from "../utils/common";
-import {validateLogin, validateRefresh} from "../middlewares/auth";
+import {validateLogin, validateRefresh, validateRegister, validateUpdateMe} from "../middlewares/auth";
 import * as authControllers from "../controllers/auth.controllers";
 
 
 const router = require("express").Router();
 
 router.post('/register',
-    // validateRegister,
-    // checkValidationResult,
+    validateRegister,
+    checkValidationResult,
     authControllers.register
 );
 
@@ -17,11 +17,11 @@ router.post('/signin',
     authControllers.login
 );
 
-// router.post('/signout',
-//     authenticateToken,
-//     authControllers.logout
-// );
-//
+router.post('/signout',
+    authenticateToken,
+    authControllers.logout
+);
+
 router.post('/refresh',
     validateRefresh,
     authControllers.refresh
@@ -33,8 +33,9 @@ router.get('/me',
 );
 
 router.put('/me',
-    // validateUpdateMe,
     authenticateToken,
+    validateUpdateMe,
+    checkValidationResult,
     authControllers.update
 );
 

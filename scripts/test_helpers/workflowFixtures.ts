@@ -415,7 +415,15 @@ export class WorkflowFixtureManager {
 
         const dynamicQuizzes = await this.prisma.quiz.findMany({
             where: {
-                title: {startsWith: this.namespace},
+                OR: [
+                    {title: {startsWith: this.namespace}},
+                    this.createdJobIds.size > 0
+                        ? {jobId: {in: Array.from(this.createdJobIds)}}
+                        : undefined,
+                    this.createdJobFamilyId
+                        ? {jobFamilyId: this.createdJobFamilyId}
+                        : undefined,
+                ].filter(Boolean) as any,
             },
             select: {
                 id: true,
@@ -442,6 +450,12 @@ export class WorkflowFixtureManager {
         if (questionIds.length > 0) {
             await this.prisma.quizQuestion.deleteMany({
                 where: {id: {in: questionIds}},
+            });
+        }
+
+        if (this.createdCompetencyId) {
+            await this.prisma.quizQuestion.deleteMany({
+                where: {competencyId: this.createdCompetencyId},
             });
         }
 

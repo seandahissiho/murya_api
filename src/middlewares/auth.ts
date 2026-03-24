@@ -1,22 +1,68 @@
+import {Genre} from "@prisma/client";
 import {body} from "express-validator";
-import {NextFunction, Request, Response} from "express";
-import jwt from "jsonwebtoken";
-import {sendResponse} from "../utils/helpers";
-import {prisma} from "../config/db";
-import {permissions_action, permissions_entity} from "@prisma/client";
+
+const optionalStringField = (field: string, message: string) =>
+    body(field)
+        .optional({nullable: true})
+        .isString()
+        .withMessage(message);
+
+export const validateRegister = [
+    body("email").optional({nullable: true}).isEmail().withMessage("Format d'email invalide"),
+    body("password")
+        .optional({nullable: true})
+        .isString()
+        .withMessage("Le mot de passe doit être une chaîne")
+        .isLength({min: 6})
+        .withMessage("Le mot de passe doit comporter au moins 6 caractères"),
+    body("phone")
+        .optional({nullable: true})
+        .isMobilePhone("any")
+        .withMessage("Format de numéro de téléphone invalide"),
+    body("deviceId")
+        .optional({nullable: true})
+        .isString()
+        .withMessage("Device ID must be a string")
+        .notEmpty()
+        .withMessage("Device ID must not be empty"),
+    body("timezone").optional({nullable: true}).isString().withMessage("Timezone must be a string"),
+];
 
 export const validateLogin = [
-    body("email").optional().isEmail().withMessage("Format d'email invalide"),
-    body("password").optional()
+    body("email").optional({nullable: true}).isEmail().withMessage("Format d'email invalide"),
+    body("password")
+        .optional({nullable: true})
+        .isString()
+        .withMessage("Le mot de passe doit être une chaîne")
         .isLength({min: 6})
-        // .withMessage("Password must be at least 6 characters long"),
         .withMessage("Le mot de passe doit comporter au moins 6 caractères"),
-    body("phone").optional()
+    body("phone")
+        .optional({nullable: true})
         .isMobilePhone("any")
-        // .withMessage("Invalid phone number format"),
         .withMessage("Format de numéro de téléphone invalide"),
-    body("deviceId").optional().isString().withMessage("Device ID must be a string"),
-    body("timezone").optional().isString().withMessage("Timezone must be a string"),
+    body("deviceId").optional({nullable: true}).isString().withMessage("Device ID must be a string"),
+    body("timezone").optional({nullable: true}).isString().withMessage("Timezone must be a string"),
+];
+
+export const validateUpdateMe = [
+    optionalStringField("firstname", "Le prénom doit être une chaîne"),
+    optionalStringField("lastname", "Le nom doit être une chaîne"),
+    body("email").optional({nullable: true}).isEmail().withMessage("Format d'email invalide"),
+    body("phone")
+        .optional({nullable: true})
+        .isMobilePhone("any")
+        .withMessage("Format de numéro de téléphone invalide"),
+    optionalStringField("avatarUrl", "L'avatar doit être une chaîne"),
+    body("birthDate")
+        .optional({nullable: true})
+        .custom((value) => value === null || !Number.isNaN(Date.parse(String(value))))
+        .withMessage("Format de date de naissance invalide"),
+    body("genre")
+        .optional({nullable: true})
+        .isIn(Object.values(Genre))
+        .withMessage("Genre invalide"),
+    optionalStringField("preferredLangCode", "La langue préférée doit être une chaîne"),
+    optionalStringField("timezone", "Timezone must be a string"),
 ];
 
 export const validateRefresh = [

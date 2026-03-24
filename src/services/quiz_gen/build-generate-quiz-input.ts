@@ -558,6 +558,15 @@ export async function buildGenerateQuizInput(params: {
             subFamilySlug: meta.subFamilySlug,
         });
     }
+    if (!competencies.length) {
+        throw new Error("No competencies available for quiz generation");
+    }
+
+    const availableCompetencyCount = new Set(competencies.map((competency) => competency.slug)).size;
+    const effectiveGenerationParameters: GenerationParameters = {
+        ...generationParameters,
+        numberOfQuestions: Math.min(generationParameters.numberOfQuestions, availableCompetencyCount),
+    };
 
     // 10) Contexte user simple
     const leagueTier = userJob.leagueTier;
@@ -579,7 +588,7 @@ export async function buildGenerateQuizInput(params: {
         last5Quizzes,
         competencySummaries,
         familySummaries,
-        generationParameters,
+        generationParameters: effectiveGenerationParameters,
     };
 
     return result;

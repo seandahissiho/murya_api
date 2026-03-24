@@ -5,10 +5,12 @@ import {generateMarkdownArticleForLastQuiz} from "../services/generateMarkdownAr
 import {detectLanguage} from "../middlewares/i18n";
 import {MURYA_ERROR} from "../constants/errorCodes";
 import {sendHandledError} from "../utils/serviceError";
+import {buildAnalyticsActorContextFromRequest} from "../analytics/context";
+import {captureServerEvent} from "../analytics/service";
+import {ServerEventName} from "../analytics/events";
 
-// 👉 Optionnel : validation simple de format
-const UTC_DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/;
-const LOCAL_DATETIME_REGEX = UTC_DATETIME_REGEX;
+const UTC_DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const LOCAL_DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?$/;
 
 export const retrieveCurrentUserJob = async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -51,6 +53,18 @@ export const setCurrentUserJob = async (req: Request, res: Response, next: NextF
             return sendResponse(res, 404, {code: MURYA_ERROR.NOT_FOUND});
         }
 
+        captureServerEvent(
+            ServerEventName.currentJobSet,
+            buildAnalyticsActorContextFromRequest(req.user),
+            {
+                job_id: userJob.job?.id ?? jobId,
+                lang,
+                request_id: req.requestId ?? null,
+                scope: userJob.scope,
+                user_job_id: userJob.id,
+            },
+        );
+
         return sendResponse(res, 200, {data: userJob});
     } catch (err) {
         return sendHandledError(res, err, 'setCurrentUserJob error:');
@@ -75,6 +89,18 @@ export const setCurrentUserJobFamily = async (req: Request, res: Response, next:
             return sendResponse(res, 404, {code: MURYA_ERROR.NOT_FOUND});
         }
 
+        captureServerEvent(
+            ServerEventName.jobFamilySet,
+            buildAnalyticsActorContextFromRequest(req.user),
+            {
+                job_family_id: userJob.jobFamily?.id ?? jobFamilyId,
+                lang,
+                request_id: req.requestId ?? null,
+                scope: userJob.scope,
+                user_job_id: userJob.id,
+            },
+        );
+
         return sendResponse(res, 200, {data: userJob});
     } catch (err) {
         return sendHandledError(res, err, 'setCurrentUserJobFamily error:');
@@ -98,6 +124,18 @@ export const updateUserJobFamilySelection = async (req: Request, res: Response, 
         }
 
         const selections = await jobService.updateUserJobFamilySelection(userId, userJobId, selectedJobIds);
+
+        captureServerEvent(
+            ServerEventName.jobFamilySelectionUpdated,
+            buildAnalyticsActorContextFromRequest(req.user),
+            {
+                request_id: req.requestId ?? null,
+                selected_job_ids: selections
+                    .filter((selection: any) => selection.isSelected)
+                    .map((selection: any) => selection.jobId),
+                user_job_id: userJobId,
+            },
+        );
 
         return sendResponse(res, 200, {data: selections});
     } catch (err) {
@@ -190,16 +228,16 @@ export const getCompetencyFamilyDetailsForUserJob = async (req: Request, res: Re
 export const retrieveDailyQuizForJob = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const userId = (req as any).user?.userId;
-        const jobId = getSingleParam(req.params.jobId);
+        const targetId = getSingleParam(req.params.jobId);
         const timezone = typeof req.query.timezone === "string" ? req.query.timezone : undefined;
-        if (!jobId) {
+        if (!targetId) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
         if (!userId) {
             return sendResponse(res, 401, {code: MURYA_ERROR.AUTH_REQUIRED});
         }
 
-        const quiz = await jobService.retrieveDailyQuizForJob(jobId, userId, await detectLanguage(req), timezone);
+        const quiz = await jobService.retrieveDailyQuizForJob(targetId, userId, await detectLanguage(req), timezone);
         if (quiz === undefined) {
             return sendResponse(res, 404, {code: MURYA_ERROR.NOT_FOUND});
         }
@@ -214,7 +252,7 @@ export const retrieveDailyQuizForJob = async (req: Request, res: Response, next:
 export const saveDailyQuizAnswers = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const userId = (req as any).user?.userId;
-        const jobId = getSingleParam(req.params.jobId);
+        const targetId = getSingleParam(req.params.jobId);
         const quizId = getSingleParam(req.params.quizId);
         const answers = req.body.answers;
         const doneAt : any = typeof req.body.doneAt === 'string' ? req.body.doneAt : undefined;
@@ -225,7 +263,7 @@ export const saveDailyQuizAnswers = async (req: Request, res: Response, next: Ne
         }
 
 
-        if (!jobId || !quizId) {
+        if (!targetId || !quizId) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
         if (!userId) {
@@ -249,15 +287,31 @@ export const saveDailyQuizAnswers = async (req: Request, res: Response, next: Ne
             }
         }
 
+        const lang = await detectLanguage(req);
         const result = await jobService.saveQuizAnswersAndComplete(
-            jobId,
+            targetId,
             quizId,
             userId,
             answers,
             doneAt,
             timezone,
-            await detectLanguage(req),
+            lang,
         );
+        if (!result.wasAlreadyCompleted) {
+            captureServerEvent(
+                ServerEventName.quizCompleted,
+                buildAnalyticsActorContextFromRequest(req.user),
+                {
+                    article_enqueue_status: result.articleEnqueueStatus ?? null,
+                    job_id: result.jobId ?? targetId,
+                    lang,
+                    quiz_id: result.quizId ?? quizId,
+                    quiz_type: result.type ?? null,
+                    request_id: req.requestId ?? null,
+                    user_job_id: result.userJobId ?? null,
+                },
+            );
+        }
         return sendResponse(res, 200, {data: result});
     } catch (err) {
         console.error('saveDailyQuizAnswers error:', err);

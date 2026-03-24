@@ -16,6 +16,8 @@ import {
 import {randomUUID} from 'crypto';
 import {DateTime} from 'luxon';
 import {prisma} from "../config/db";
+import {JobEventName} from "../analytics/events";
+import {captureJobEvent} from "../analytics/service";
 import {getTranslationsMap, resolveFields} from "../i18n/translate";
 import {MURYA_ERROR} from "../constants/errorCodes";
 import {enqueueMciJob, getRedisClient} from "../config/redis";
@@ -36,10 +38,35 @@ const IRT_LEARNING_RATE = 0.1;
 const PREVIEW_COMPETENCY_CACHE_TTL_SECONDS = 30;
 const PREVIEW_COMPETENCY_CACHE_TIMEOUT_MS = 200;
 const COMPETENCY_PROFILE_HISTORY_RETURN_LIMIT = 20;
+const POSITIONING_QUIZ_COUNT = 5;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const LEAGUE_TIER_THRESHOLDS: Array<{max: number; tier: LeagueTier}> = [
+    {max: 10, tier: LeagueTier.IRON},
+    {max: 20, tier: LeagueTier.BRONZE},
+    {max: 30, tier: LeagueTier.SILVER},
+    {max: 40, tier: LeagueTier.GOLD},
+    {max: 50, tier: LeagueTier.PLATINUM},
+    {max: 60, tier: LeagueTier.EMERALD},
+    {max: 70, tier: LeagueTier.DIAMOND},
+    {max: 80, tier: LeagueTier.MASTER},
+    {max: 90, tier: LeagueTier.GRANDMASTER},
+];
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
 const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
+
+const getTranslatedValue = (
+    translations: Map<string, string>,
+    entityId: string | null | undefined,
+    field: string,
+    fallback: string | null | undefined,
+) => {
+    if (!entityId) {
+        return fallback ?? null;
+    }
+    return translations.get(`${entityId}::${field}`) ?? fallback ?? null;
+};
 
 const getEffectivePoints = (item: any, question: any) =>
     item.pointsOverride ?? question.defaultPoints ?? 0;
@@ -133,7 +160,7 @@ const getMaxStreakBonus = (questionCount: number): number => {
 };
 
 async function resolveJobOrFamilyId(targetId: string) {
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(targetId);
+    const isUuid = UUID_REGEX.test(targetId);
     if (!isUuid) {
         throw buildServiceError('Invalid job or job family id', 400);
     }
@@ -219,53 +246,105 @@ async function ensureUserJobFamilyTrack(userId: string, jobFamilyId: string) {
 async function localizeQuizContent(quiz: any, lang: string) {
     if (!quiz) return quiz;
 
-    const localizedQuiz = await resolveFields({
-        entity: 'Quiz',
-        entityId: quiz.id,
-        fields: ['title', 'description'],
-        lang,
-        base: {title: quiz.title, description: quiz.description},
-    });
-
     const derivedQuestions = mapQuizItemsToQuestions(quiz);
-    const questions = await Promise.all(
-        derivedQuestions.map(async (q: any) => {
-            const localizedQuestion = await resolveFields({
-                entity: 'QuizQuestion',
-                entityId: q.id,
-                fields: ['text'],
-                lang,
-                base: {text: q.text},
-            });
+    if (!lang) {
+        return {...quiz, questions: derivedQuestions};
+    }
 
-            const localizedCompetency = q.competency
-                ? await resolveFields({
-                    entity: 'Competency',
-                    entityId: q.competency.id,
-                    fields: ['name', 'description'],
-                    lang,
-                    base: q.competency,
-                })
-                : undefined;
-
-            const responses = await Promise.all(
-                (q.responses ?? []).map(async (r: any) => {
-                    const localizedResponse = await resolveFields({
-                        entity: 'QuizResponse',
-                        entityId: r.id,
-                        fields: ['text'],
-                        lang,
-                        base: {text: r.text},
-                    });
-                    return {...r, ...localizedResponse};
-                })
-            );
-
-            return {...q, ...localizedQuestion, competency: localizedCompetency, responses};
-        })
+    const questionIds = Array.from(
+        new Set(
+            derivedQuestions
+                .map((question: any) => question.id)
+                .filter((id): id is string => typeof id === 'string' && UUID_REGEX.test(id)),
+        ),
+    );
+    const competencyIds = Array.from(
+        new Set(
+            derivedQuestions
+                .map((question: any) => question.competency?.id)
+                .filter((id): id is string => typeof id === 'string' && UUID_REGEX.test(id)),
+        ),
+    );
+    const responseIds = Array.from(
+        new Set(
+            derivedQuestions.flatMap((question: any) =>
+                (question.responses ?? [])
+                    .map((response: any) => response.id)
+                    .filter((id: unknown): id is string => typeof id === 'string' && UUID_REGEX.test(id)),
+            ),
+        ),
     );
 
-    return {...quiz, ...localizedQuiz, questions};
+    const [quizTranslations, questionTranslations, competencyTranslations, responseTranslations] = await Promise.all([
+        getTranslationsMap({
+            entity: 'Quiz',
+            entityIds: typeof quiz.id === 'string' && UUID_REGEX.test(quiz.id) ? [quiz.id] : [],
+            fields: ['title', 'description'],
+            lang,
+        }),
+        getTranslationsMap({
+            entity: 'QuizQuestion',
+            entityIds: questionIds,
+            fields: ['text'],
+            lang,
+        }),
+        getTranslationsMap({
+            entity: 'Competency',
+            entityIds: competencyIds,
+            fields: ['name', 'description'],
+            lang,
+        }),
+        getTranslationsMap({
+            entity: 'QuizResponse',
+            entityIds: responseIds,
+            fields: ['text'],
+            lang,
+        }),
+    ]);
+
+    const questions = derivedQuestions.map((question: any) => {
+        const responses = (question.responses ?? []).map((response: any) => ({
+            ...response,
+            text: getTranslatedValue(
+                responseTranslations,
+                response.id,
+                'text',
+                response.text,
+            ),
+        }));
+
+        const competency = question.competency
+            ? {
+                ...question.competency,
+                name: getTranslatedValue(
+                    competencyTranslations,
+                    question.competency.id,
+                    'name',
+                    question.competency.name,
+                ),
+                description: getTranslatedValue(
+                    competencyTranslations,
+                    question.competency.id,
+                    'description',
+                    question.competency.description,
+                ),
+            }
+            : undefined;
+
+        return {
+            ...question,
+            text: getTranslatedValue(questionTranslations, question.id, 'text', question.text),
+            competency,
+            responses,
+        };
+    });
+
+    return {
+        ...quiz,
+        title: getTranslatedValue(quizTranslations, quiz.id, 'title', quiz.title),
+        description: getTranslatedValue(quizTranslations, quiz.id, 'description', quiz.description),
+        questions,
+    };
 }
 
 async function getTopCompetencyFamilyIdsForJobs(jobIds: string[], limit = 5) {
@@ -1051,7 +1130,7 @@ async function createUserQuizzesForJob(userJobId: string, jobId: string, userId:
         }
         // link the userQuizzes to userJob
         await prisma.userJob.update({
-            where: {userId_jobId: {userId, jobId}},
+            where: {id: userJobId},
             data: {
                 quizzes: {
                     connect: userQuizzes.map((uq) => ({id: uq.id})),
@@ -1089,7 +1168,7 @@ async function createUserQuizzesForJobFamily(userJobId: string, jobFamilyId: str
         orderBy: getPositioningQuizOrderBy(),
     });
 
-    if (!quizzes.length || quizzes.length < 5) {
+    if (quizzes.length < POSITIONING_QUIZ_COUNT) {
         throw new Error('Not enough positioning quizzes available for this job family');
     }
 
@@ -1168,13 +1247,15 @@ export const retrieveDailyQuizForJob = async (
                 },
                 id: true,
                 userId: true,
+                scope: true,
+                status: true,
                 selectedJobs: {where: {isSelected: true}, select: {jobId: true}},
             },
         });
-        if (!userJob) {
-            const created = await ensureUserJobFamilyTrack(userId, resolved.jobFamilyId!);
+        if (!userJob || userJob.scope !== UserJobScope.JOB_FAMILY || userJob.status !== UserJobStatus.CURRENT) {
+            await setCurrentUserJobFamily(userId, resolved.jobFamilyId!, lang);
             userJob = await prisma.userJob.findUnique({
-                where: {id: created.id},
+                where: {userId_jobFamilyId: {userId, jobFamilyId: resolved.jobFamilyId!}},
                 select: {
                     quizzes: {
                         where: {
@@ -1188,6 +1269,8 @@ export const retrieveDailyQuizForJob = async (
                     },
                     id: true,
                     userId: true,
+                    scope: true,
+                    status: true,
                     selectedJobs: {where: {isSelected: true}, select: {jobId: true}},
                 },
             });
@@ -1212,7 +1295,7 @@ export const retrieveDailyQuizForJob = async (
             },
         });
         const currentIndex = completionCount || 0;
-        if (completionCount < 5) {
+        if (completionCount < POSITIONING_QUIZ_COUNT) {
         const positioningQuiz = userJob.quizzes.find(
             (uq: UserQuiz) => uq.type === QuizType.POSITIONING && uq.index === currentIndex
         );
@@ -1351,19 +1434,40 @@ export const retrieveDailyQuizForJob = async (
     // check if user has completed the positioning quiz for the job, if not, return then positioningQuiz
     let userJob: any = await prisma.userJob.findUnique({
         where: {userId_jobId: {userId, jobId: resolved.jobId!}},
-        select: {quizzes: true, completedQuizzes: true, id: true, jobId: true, userId: true},
+        select: {
+            quizzes: true,
+            completedQuizzes: true,
+            id: true,
+            jobId: true,
+            userId: true,
+            scope: true,
+            status: true,
+            jobFamilyId: true,
+        },
     });
-    if (!userJob) {
-        // create the userJob entry?
-        userJob = await prisma.userJob.create({
-            data: {userId, jobId: resolved.jobId!},
-            select: {quizzes: true, completedQuizzes: true, id: true, jobId: true, userId: true},
+    if (
+        !userJob
+        || userJob.scope !== UserJobScope.JOB
+        || userJob.status !== UserJobStatus.CURRENT
+        || userJob.jobFamilyId !== null
+    ) {
+        await setCurrentUserJob(userId, resolved.jobId!, lang);
+        userJob = await prisma.userJob.findUnique({
+            where: {userId_jobId: {userId, jobId: resolved.jobId!}},
+            select: {
+                quizzes: true,
+                completedQuizzes: true,
+                id: true,
+                jobId: true,
+                userId: true,
+                scope: true,
+                status: true,
+                jobFamilyId: true,
+            },
         });
         if (!userJob) {
             throw new Error('Failed to create userJob entry');
         }
-
-        await createUserQuizzesForJob(userJob.id, resolved.jobId!, userId);
     }
 
     const completionCount = await prisma.userQuiz.count({
@@ -1380,7 +1484,7 @@ export const retrieveDailyQuizForJob = async (
         },
         skip: 0,
     });
-    const completedPositioningQuiz = completionCount >= 5;
+    const completedPositioningQuiz = completionCount >= POSITIONING_QUIZ_COUNT;
     if (!completedPositioningQuiz) {
         return await retrievePositioningQuizForJob(userJob, lang);
     }
@@ -1808,6 +1912,24 @@ export const generatePostQuizArticle = async (
         if (generatedArticle && typeof generatedArticle === "object" && "id" in generatedArticle) {
             const generatedArticleId = generatedArticle.id;
             if (typeof generatedArticleId === "string") {
+                const userJob = UUID_REGEX.test(userJobId)
+                    ? await prisma.userJob.findUnique({
+                        where: {id: userJobId},
+                        select: {jobId: true},
+                    })
+                    : null;
+                captureJobEvent(
+                    JobEventName.articleGeneratedInline,
+                    {
+                        article_enqueue_status: "generated_inline",
+                        job_id: userJob?.jobId ?? null,
+                        job_type: "article",
+                        resource_id: generatedArticleId,
+                        status: "generated_inline",
+                        user_id: userId,
+                        user_job_id: userJobId,
+                    },
+                );
                 return {
                     generatedArticleId,
                     articleEnqueueStatus: 'generated_inline',
@@ -1880,7 +2002,7 @@ async function generateNextQuiz(updatedUserQuiz: any, userJobId: string, userId:
 }
 
 export const saveQuizAnswersAndComplete = async (
-    jobId: string,
+    jobOrFamilyId: string,
     quizId: string,
     userId: string,
     answers: AnswerInput[],
@@ -1940,7 +2062,7 @@ export const saveQuizAnswersAndComplete = async (
         const userJobs = await tx.userJob.findMany({
             where: {
                 userId,
-                OR: [{jobId}, {jobFamilyId: jobId}],
+                OR: [{jobId: jobOrFamilyId}, {jobFamilyId: jobOrFamilyId}],
             },
             select: {
                 id: true,
@@ -2245,12 +2367,13 @@ export const saveQuizAnswersAndComplete = async (
             if (resolved.isCorrect) {
                 streak += 1;
                 const timeLimit = getEffectiveTimeLimit(item, resolved.question);
-                const timeBonus = timeLimit - resolved.timeToAnswer;
+                const timeBonus = Math.max(0, timeLimit - resolved.timeToAnswer);
                 bonusPoints += timeBonus + getStreakBonus(streak);
             } else {
                 streak = 0;
             }
         }
+        bonusPoints = Math.max(0, bonusPoints);
 
         const percentage = maxScoreWithBonus > 0
             ? ((totalScore + bonusPoints) / maxScoreWithBonus) * 100
@@ -2783,15 +2906,7 @@ export const saveQuizAnswersAndComplete = async (
         }
 
         const totalRaw = radarRows.reduce((sum: number, row: any) => sum + Number(row.rawScore0to10 ?? 0), 0);
-        const nextTier = totalRaw <= 10
-            ? LeagueTier.IRON
-            : totalRaw <= 20
-                ? LeagueTier.BRONZE
-                : totalRaw <= 30
-                    ? LeagueTier.SILVER
-                    : totalRaw <= 40
-                        ? LeagueTier.GOLD
-                        : LeagueTier.PLATINUM;
+        const nextTier = LEAGUE_TIER_THRESHOLDS.find(({max}) => totalRaw <= max)?.tier ?? LeagueTier.CHALLENGER;
         const nextLeaguePoints = totalRaw;
 
         const previousTier = resolvedUserJob.leagueTier;
@@ -2899,7 +3014,7 @@ export const saveQuizAnswersAndComplete = async (
 
         realtimeBus.publishToUser(userId, 'progress.updated', {
             userJobId: userJob.id,
-            jobId: userJob.jobId ?? jobId,
+            jobId: userJob.jobId ?? jobOrFamilyId,
             quizId: updatedUserQuiz.quizId,
             quizType: updatedUserQuiz.type,
             percentage: updatedUserQuiz.percentage ?? 0,
@@ -2912,7 +3027,7 @@ export const saveQuizAnswersAndComplete = async (
 
     let quizResult = updatedUserQuiz;
     if (!wasAlreadyCompleted) {
-        const jobIdForGeneration = userJob.jobId ?? jobId;
+        const jobIdForGeneration = userJob.jobId ?? jobOrFamilyId;
         quizResult = await generateNextQuiz(updatedUserQuiz, userJob.id, userId, jobIdForGeneration);
     }
 
@@ -2931,6 +3046,7 @@ export const saveQuizAnswersAndComplete = async (
         leaguePoints,
         generatedArticle,
         articleEnqueueStatus,
+        wasAlreadyCompleted,
     };
 };
 

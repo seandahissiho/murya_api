@@ -1,9 +1,10 @@
 import "dotenv/config";
 
 import { Command } from "commander";
-import OpenAI from "openai";
+import {z} from "zod";
 import { prisma } from "../src/config/db";
 import { upsertTranslationsBulk } from "../src/i18n/upsert";
+import {litellmClient} from "../src/mci/llm/litellm-adapter";
 import { ENTITY_CONFIGS, EntityConfig } from "./i18n-translation-config";
 import {
     buildTranslationConfigAuditReport,
@@ -57,16 +58,11 @@ console.log("");
 
 const modelName =
     (options.model as string | undefined) ||
+    process.env.TRANSLATION_MODEL ||
     process.env.OPENAI_TRANSLATION_MODEL ||
-    "gpt-4o-mini";
-
-const openai = (() => {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
-        throw new Error("OPENAI_API_KEY is required for translation.");
-    }
-    return new OpenAI({ apiKey });
-})();
+    process.env.LITELLM_CHAT_MODEL ||
+    process.env.OPENAI_MODEL ||
+    "murya-chat";
 
 const cleanText = (value: unknown): string => {
     if (value === null || value === undefined) return "";
@@ -82,6 +78,12 @@ const chunk = <T,>(items: T[], size: number): T[][] => {
 };
 
 const translateCache = new Map<string, string>();
+const translationResponseSchema = z.object({
+    translations: z.array(z.object({
+        id: z.string(),
+        text: z.string(),
+    })).default([]),
+});
 
 async function translateBatch(tasks: TranslationTask[], targetLang: string): Promise<Map<string, string>> {
     const result = new Map<string, string>();
@@ -116,34 +118,19 @@ async function translateBatch(tasks: TranslationTask[], targetLang: string): Pro
         inputPayload,
     )}`;
 
-    const response = await openai.responses.create({
-        model: modelName,
-        input: [
+    const response = await litellmClient.chatStructured(
+        [
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt },
         ],
-        temperature: 0.2,
-        text: { format: { type: "json_object" } },
-    });
+        translationResponseSchema,
+        {
+            model: modelName,
+            temperature: 0.2,
+        },
+    );
 
-    const raw = response.output_text?.trim() ?? "";
-    if (!raw) {
-        throw new Error("OpenAI returned an empty response.");
-    }
-
-    const cleaned = raw
-        .replace(/^```(?:json)?/i, "")
-        .replace(/```$/, "")
-        .trim();
-
-    let parsed: { translations?: { id: string; text: string }[] } | null = null;
-    try {
-        parsed = JSON.parse(cleaned);
-    } catch (err) {
-        throw new Error("Failed to parse OpenAI JSON output.");
-    }
-
-    const translations = parsed?.translations ?? [];
+    const translations = response.translations ?? [];
     for (const item of translations) {
         if (!item?.id) continue;
         const text = cleanText(item.text);

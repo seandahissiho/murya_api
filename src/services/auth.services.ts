@@ -34,18 +34,18 @@ export const register = async (
     deviceId?: string,
     rawPassword?: string,
     timezone?: string,
-): Promise<User> => {
+): Promise<{user: User; created: boolean}> => {
     if (!email && !phone && deviceId) {
         const exist = await prisma.user.findUnique({
             where: {deviceId: deviceId as string},
         });
         if (exist) {
-            return exist;
+            return {user: exist, created: false};
         }
     }
 
     const hash = rawPassword ? await bcrypt.hash(rawPassword, SALT_ROUNDS) : null;
-    return prisma.user.create({
+    const user = await prisma.user.create({
         data: {
             // firstname,
             // lastname,
@@ -55,13 +55,14 @@ export const register = async (
             password: hash,
             // birthDate,
             isAdmin: false, // Par défaut, l'utilisateur n'est pas admin
-              isActive: true, // Par défaut, l'utilisateur n'est pas actif
+              isActive: true, // Par défaut, l'utilisateur est actif
               lastLogin: null, // Pas de date de dernier login à l'inscription
               avatarUrl: null, // Pas d'avatar par défaut
               timezone: normalizeTimezone(timezone),
               roleId: await getDefaultRole(), // Récupérer le rôle par défaut
           }
       });
+    return {user, created: true};
 };
 
 // Connexion : validation, update lastLogin et émission d'un JWT
@@ -71,7 +72,7 @@ export const login = async (
     deviceId?: string,
     rawPassword?: string,
     timezone?: string,
-): Promise<{ access_token: string; refresh_token: string }> => {
+): Promise<{ access_token: string; refresh_token: string; user: User }> => {
     if (!email && !phone && !deviceId) {
         throw new Error('Email, téléphone ou deviceId requis pour la connexion');
     }
@@ -121,10 +122,6 @@ export const login = async (
         },
     );
 
-    if (!access_token) {
-        throw new Error('Failed to generate access token');
-    }
-
     const refresh_token = jwt.sign(
         {userId: user.id, userRole: user.roleId, isAdmin: user.isAdmin},
         process.env.JWT_REFRESH_SECRET as string,
@@ -132,10 +129,6 @@ export const login = async (
             expiresIn: REFRESH_TOKEN_EXPIRY,
         },
     );
-
-    if (!refresh_token) {
-        throw new Error('Failed to generate refresh token');
-    }
 
       const effectiveTimezone = normalizeTimezone(timezone ?? user.timezone);
 
@@ -150,7 +143,7 @@ export const login = async (
 
       await updateLoginStreak(user.id, effectiveTimezone);
 
-    return {access_token, refresh_token}
+    return {access_token, refresh_token, user}
 };
 
 // Récupération des informations de l'utilisateur
@@ -216,6 +209,15 @@ export const refresh = async (refreshToken: string): Promise<{ access_token: str
     return {access_token: newAccessToken, user, refresh_token: newRefreshToken};
 
 }
+
+export const logout = async (userId: string) => {
+    await prisma.user.update({
+        where: {id: userId},
+        data: {
+            refreshToken: null,
+        },
+    });
+};
 
 export const updateMe = async (
     userId: string,
