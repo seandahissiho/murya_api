@@ -1,5 +1,6 @@
 /* eslint-disable no-console */
-import {QuizQuestionType, QuizType} from '@prisma/client';
+import {CurrencyType, QuizQuestionType, QuizType} from '@prisma/client';
+import {DateTime} from 'luxon';
 import {prisma} from '../src/config/db';
 import {register} from '../src/services/auth.services';
 import {
@@ -43,6 +44,13 @@ const pickOne = <T>(items: T[]): T => items[Math.floor(Math.random() * items.len
 
 const parseBooleanEnv = (value: string | undefined) =>
     ["1", "true", "yes", "y", "on"].includes((value ?? "").toLowerCase());
+
+const shouldResetExistingSeedState = () => {
+    if (process.env.SEED_RESET_BTS_CIEL_USERS === undefined) {
+        return true;
+    }
+    return parseBooleanEnv(process.env.SEED_RESET_BTS_CIEL_USERS);
+};
 
 const shuffle = <T>(items: T[]) => {
     const cloned = [...items];
@@ -253,6 +261,88 @@ const buildJonathanStrategy = async (
     return strategyByQuestionId;
 };
 
+const buildSeedCompletionTimes = (quizzesToComplete: number) => {
+    const now = DateTime.now().setZone(TIMEZONE).startOf('second');
+    const dayStart = now.startOf('day').plus({seconds: 1});
+    const availableSpanSeconds = Math.max(0, Math.floor(now.diff(dayStart, 'seconds').seconds));
+    const slotCount = Math.max(quizzesToComplete - 1, 1);
+    const spacingSeconds = quizzesToComplete <= 1
+        ? 0
+        : Math.max(1, Math.floor(availableSpanSeconds / slotCount));
+    const earliest = quizzesToComplete <= 1
+        ? now
+        : now.minus({seconds: spacingSeconds * (quizzesToComplete - 1)});
+    const start = earliest < dayStart ? dayStart : earliest;
+
+    return Array.from({length: quizzesToComplete}, (_, index) =>
+        start.plus({seconds: spacingSeconds * index}).toUTC().toISO() ?? new Date().toISOString(),
+    );
+};
+
+const resetSeedUserState = async (
+    userId: string,
+    jobFamilyId: string,
+    jobId: string,
+) => {
+    const userJobs = await prisma.userJob.findMany({
+        where: {
+            userId,
+            OR: [{jobFamilyId}, {jobId}],
+        },
+        select: {id: true},
+    });
+    const userJobIds = userJobs.map((userJob) => userJob.id);
+    if (!userJobIds.length) {
+        return;
+    }
+
+    const userQuizzes = await prisma.userQuiz.findMany({
+        where: {userJobId: {in: userJobIds}},
+        select: {id: true},
+    });
+    const userQuizIds = userQuizzes.map((quiz) => quiz.id);
+
+    await prisma.$transaction(async (tx) => {
+        if (userQuizIds.length) {
+            await tx.currencyLedger.deleteMany({
+                where: {
+                    userId,
+                    currency: CurrencyType.DIAMONDS,
+                    refType: 'UserQuiz',
+                    refId: {in: userQuizIds},
+                },
+            });
+        }
+
+        await tx.userQuestGroup.deleteMany({
+            where: {
+                userId,
+                OR: [
+                    {userJobId: {in: userJobIds}},
+                    {userJobId: null},
+                ],
+            },
+        });
+        await tx.userQuest.deleteMany({where: {userId}});
+        await tx.userJob.deleteMany({
+            where: {id: {in: userJobIds}},
+        });
+
+        const remainingDiamonds = await tx.currencyLedger.aggregate({
+            where: {
+                userId,
+                currency: CurrencyType.DIAMONDS,
+            },
+            _sum: {delta: true},
+        });
+
+        await tx.user.update({
+            where: {id: userId},
+            data: {diamonds: remainingDiamonds._sum.delta ?? 0},
+        });
+    });
+};
+
 const completePositioningQuizzes = async (
     targetId: string,
     userId: string,
@@ -260,13 +350,14 @@ const completePositioningQuizzes = async (
     strategyByQuestionId?: Map<string, AnswerStrategy>,
     defaultStrategy: AnswerStrategy = 'random',
 ) => {
+    const completionTimes = buildSeedCompletionTimes(quizzesToComplete);
     for (let i = 0; i < quizzesToComplete; i += 1) {
         const quiz = await retrieveDailyQuizForJob(targetId, userId, LOCALE);
         if (!quiz) {
             throw new Error(`Quiz introuvable pour ${userId} (index ${i + 1}).`);
         }
         const answers = buildAnswerPayload(quiz, strategyByQuestionId, defaultStrategy);
-        const doneAt = new Date(Date.now() - (quizzesToComplete - i) * 60 * 60 * 1000).toISOString();
+        const doneAt = completionTimes[i] ?? DateTime.now().setZone(TIMEZONE).toUTC().toISO();
         await saveQuizAnswersAndComplete(targetId, quiz.id, userId, answers, doneAt, TIMEZONE, LOCALE);
     }
 };
@@ -311,6 +402,7 @@ export async function seedBtsCielUsers() {
     }
 
     const canGenerateDaily = parseBooleanEnv(process.env.SEED_ENABLE_DAILY_QUIZZES);
+    const resetExistingSeedState = shouldResetExistingSeedState();
 
     for (const userSeed of USERS) {
         const user = await ensureSeedUser(
@@ -320,6 +412,11 @@ export async function seedBtsCielUsers() {
             userSeed.lastname,
             userSeed.avatarUrl,
         );
+
+        if (resetExistingSeedState) {
+            await resetSeedUserState(user.id, jobFamily.id, operateurJob.id);
+        }
+
         await setCurrentUserJobFamily(user.id, jobFamily.id, LOCALE);
 
         const targetQuizzes = randomInt(1, 5);
