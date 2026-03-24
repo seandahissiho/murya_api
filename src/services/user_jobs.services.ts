@@ -26,7 +26,7 @@ import {assignPositioningQuestsForUserJob, getActiveUserJobQuestGroup, trackEven
 import {realtimeBus} from "../realtime/realtimeBus";
 import {selectRankingNeighbors} from "../utils/ranking";
 import {applyDiamondsLedgerDelta} from "../utils/currencyLedger";
-import {isSameDayInTimezone, normalizeTimezone} from "../utils/timezone";
+import {buildUtcWindowForSharedPeriod, isSameDayInTimezone} from "../utils/timezone";
 import {generateDailyQuizFromContext} from "../mci/agents/dailyQuizAgent";
 import {
     resolveDailyQuizGenerationContext,
@@ -34,12 +34,17 @@ import {
 } from "./quiz_gen/daily-quiz-generation-context";
 import type {QuizOutput} from "../mci/schemas/quiz.schema";
 import {POSITIONING_QUIZ_COUNT} from "../constants/quiz";
+import {resolveUserTimezone} from "./timezone.service";
 
 const IRT_LEARNING_RATE = 0.1;
+const MIN_IRT_LEARNING_RATE = 0.02;
 const PREVIEW_COMPETENCY_CACHE_TTL_SECONDS = 30;
 const PREVIEW_COMPETENCY_CACHE_TIMEOUT_MS = 200;
 const COMPETENCY_PROFILE_HISTORY_RETURN_LIMIT = 20;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MIN_HALF_LIFE_DAYS = 0.25;
+const MAX_HALF_LIFE_DAYS = 365;
+const SECONDS_PER_DAY = 24 * 60 * 60;
 const LEAGUE_TIER_THRESHOLDS: Array<{max: number; tier: LeagueTier}> = [
     {max: 10, tier: LeagueTier.IRON},
     {max: 20, tier: LeagueTier.BRONZE},
@@ -52,6 +57,51 @@ const LEAGUE_TIER_THRESHOLDS: Array<{max: number; tier: LeagueTier}> = [
     {max: 90, tier: LeagueTier.GRANDMASTER},
     {max: Number.POSITIVE_INFINITY, tier: LeagueTier.CHALLENGER},
 ];
+const LEAGUE_TIER_ORDER: LeagueTier[] = LEAGUE_TIER_THRESHOLDS.map(({tier}) => tier);
+
+type ResolvedAnswer = {
+    answerId: string;
+    questionId: string;
+    competencyId: string;
+    item: any;
+    question: any;
+    points: number;
+    isCorrect: boolean;
+    score: number;
+    timeToAnswer: number;
+    responseIds: string[];
+    freeTextAnswer: string | null;
+};
+
+type CompetencyAggregate = {
+    scorePoints: number;
+    maxPoints: number;
+    correctCount: number;
+    totalCount: number;
+    totalTime: number;
+    sumB: number;
+    itemCount: number;
+};
+
+type CompetencyState = {
+    ujc: any;
+    theta: number;
+    thetaVar: number;
+    thetaBefore: number | null;
+    thetaUpdatedAt: Date | null;
+    halfLifeDays: number;
+    halfLifeBefore: number;
+    halfLifeAfter: number;
+    lastPracticedAt: Date | null;
+    hlrUpdatedAt: Date | null;
+};
+
+type FamilyProgressionTargets = {
+    beginner: number;
+    junior: number;
+    mid: number;
+    senior: number;
+};
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
@@ -158,6 +208,199 @@ const getMaxStreakBonus = (questionCount: number): number => {
         total += getStreakBonus(i);
     }
     return total;
+};
+
+const getTimeBonusPoints = (timeLimitSeconds: number, timeToAnswerSeconds: number, questionPoints: number): number => {
+    if (timeLimitSeconds <= 0 || questionPoints <= 0) {
+        return 0;
+    }
+    const remainingRatio = clamp((timeLimitSeconds - timeToAnswerSeconds) / timeLimitSeconds, 0, 1);
+    return Math.round(remainingRatio * questionPoints);
+};
+
+const computeQuizScoreSummary = (
+    items: any[],
+    resolvedAnswers: ResolvedAnswer[],
+    resolvedByQuestionId: Map<string, ResolvedAnswer>,
+) => {
+    const maxScore = items.reduce(
+        (sum: number, item: any) => sum + getEffectivePoints(item, item.question),
+        0,
+    );
+    const maxTimeBonus = items.reduce((sum: number, item: any) => {
+        const timeLimit = getEffectiveTimeLimit(item, item.question);
+        if (timeLimit <= 0) {
+            return sum;
+        }
+        return sum + Math.max(0, getEffectivePoints(item, item.question));
+    }, 0);
+    const maxScoreWithBonus = maxScore + maxTimeBonus + getMaxStreakBonus(items.length);
+
+    const totalScore = resolvedAnswers.reduce((sum, answer) => sum + answer.score, 0);
+    let bonusPoints = 0;
+    let streak = 0;
+    for (const item of items) {
+        const resolved = resolvedByQuestionId.get(item.questionId);
+        if (!resolved) {
+            continue;
+        }
+        if (resolved.isCorrect) {
+            streak += 1;
+            const timeLimit = getEffectiveTimeLimit(item, resolved.question);
+            const timeBonus = getTimeBonusPoints(timeLimit, resolved.timeToAnswer, resolved.points);
+            bonusPoints += timeBonus + getStreakBonus(streak);
+        } else {
+            streak = 0;
+        }
+    }
+    bonusPoints = Math.max(0, bonusPoints);
+
+    const percentage = maxScoreWithBonus > 0
+        ? ((totalScore + bonusPoints) / maxScoreWithBonus) * 100
+        : 0;
+
+    return {
+        totalScore,
+        maxScore,
+        bonusPoints,
+        maxScoreWithBonus,
+        percentage,
+    };
+};
+
+const buildCompetencyAggregates = (resolvedAnswers: ResolvedAnswer[]) => {
+    const competencyAgg = new Map<string, CompetencyAggregate>();
+
+    for (const resolved of resolvedAnswers) {
+        const agg = competencyAgg.get(resolved.competencyId) ?? {
+            scorePoints: 0,
+            maxPoints: 0,
+            correctCount: 0,
+            totalCount: 0,
+            totalTime: 0,
+            sumB: 0,
+            itemCount: 0,
+        };
+        agg.scorePoints += resolved.score;
+        agg.maxPoints += resolved.points;
+        agg.correctCount += resolved.isCorrect ? 1 : 0;
+        agg.totalCount += 1;
+        agg.totalTime += resolved.timeToAnswer;
+        agg.sumB += Number(resolved.question.irtB ?? 0);
+        agg.itemCount += 1;
+        competencyAgg.set(resolved.competencyId, agg);
+    }
+
+    return competencyAgg;
+};
+
+const getAdaptiveIrtLearningRate = (thetaVar: number) =>
+    clamp(IRT_LEARNING_RATE * Math.sqrt(Math.max(thetaVar, 0)), MIN_IRT_LEARNING_RATE, IRT_LEARNING_RATE);
+
+const computeNextHalfLifeDays = (
+    currentHalfLifeDays: number,
+    pSession: number,
+    lagSecondsSincePrev: number | null,
+) => {
+    if (lagSecondsSincePrev === null) {
+        return clamp(1 + 2 * pSession, MIN_HALF_LIFE_DAYS, MAX_HALF_LIFE_DAYS);
+    }
+
+    const currentHalfLife = clamp(
+        currentHalfLifeDays > 0 ? currentHalfLifeDays : 1,
+        MIN_HALF_LIFE_DAYS,
+        MAX_HALF_LIFE_DAYS,
+    );
+    const elapsedDays = lagSecondsSincePrev / SECONDS_PER_DAY;
+    const expectedRetention = Math.pow(2, -elapsedDays / currentHalfLife);
+    const retentionGap = pSession - expectedRetention;
+
+    let multiplier: number;
+    if (pSession >= 0.8) {
+        const elapsedFactor = clamp(elapsedDays / currentHalfLife, 0, 2);
+        multiplier = 1.15 + Math.max(retentionGap, 0) * 0.6 + elapsedFactor * 0.15;
+    } else if (pSession >= 0.5) {
+        multiplier = 1 + retentionGap * 0.25;
+    } else {
+        multiplier = 0.7 - Math.max(expectedRetention - pSession, 0) * 0.4;
+    }
+
+    return clamp(
+        currentHalfLife * clamp(multiplier, 0.25, 2.5),
+        MIN_HALF_LIFE_DAYS,
+        MAX_HALF_LIFE_DAYS,
+    );
+};
+
+const computeFamilyKiviatScores = (
+    competencyIdsForFamily: string[],
+    masteryByAllCompetencyId: Map<string, {mastery30d: number; masteryNow: number}>,
+    masteryBlendWeight: number,
+) => {
+    if (!competencyIdsForFamily.length) {
+        return {
+            rawScore0to10: 0,
+            radarScore0to5: 0,
+            continuous0to10: 0,
+            masteryAvg0to1: 0,
+        };
+    }
+
+    const blendedMasterySum = competencyIdsForFamily.reduce((sum: number, compId: string) => {
+        const mastery = masteryByAllCompetencyId.get(compId) ?? {mastery30d: 0, masteryNow: 0};
+        const blended = masteryBlendWeight * mastery.masteryNow
+            + (1 - masteryBlendWeight) * mastery.mastery30d;
+        return sum + blended;
+    }, 0);
+
+    // Family radar values should stay in their documented ranges regardless of family size.
+    const masteryAvg0to1 = clamp(blendedMasterySum / competencyIdsForFamily.length, 0, 1);
+    const continuous0to10 = masteryAvg0to1 * 10;
+    const rawScore0to10 = continuous0to10;
+    const radarScore0to5 = masteryAvg0to1 * 5;
+
+    return {
+        rawScore0to10,
+        radarScore0to5,
+        continuous0to10,
+        masteryAvg0to1,
+    };
+};
+
+const resolveLeagueFromRadarRows = (radarRows: Array<{rawScore0to10: number | null | undefined}>) => {
+    const totalRaw = radarRows.reduce((sum: number, row) => sum + Number(row.rawScore0to10 ?? 0), 0);
+    const maxAttainableRaw = Math.max(radarRows.length * 10, 10);
+    const normalizedLeagueScore = clamp((totalRaw / maxAttainableRaw) * 100, 0, 100);
+    const nextTierThreshold = LEAGUE_TIER_THRESHOLDS.find(({max}) => normalizedLeagueScore <= max);
+    if (!nextTierThreshold) {
+        throw new Error("LEAGUE_TIER_THRESHOLDS must define a terminal tier");
+    }
+    return {
+        totalRaw,
+        nextTier: nextTierThreshold.tier,
+        nextLeaguePoints: Math.round(totalRaw),
+    };
+};
+
+const getLeagueTierRank = (tier: LeagueTier | null | undefined) => {
+    if (!tier) {
+        return -1;
+    }
+    return LEAGUE_TIER_ORDER.indexOf(tier);
+};
+
+const getLeagueHistoryReason = (
+    previousTier: LeagueTier | null | undefined,
+    nextTier: LeagueTier,
+) => (getLeagueTierRank(nextTier) >= getLeagueTierRank(previousTier) ? "PROMOTED" : "DEMOTED");
+
+export const __userJobsInternals = {
+    getTimeBonusPoints,
+    getAdaptiveIrtLearningRate,
+    computeNextHalfLifeDays,
+    computeFamilyKiviatScores,
+    resolveLeagueFromRadarRows,
+    getLeagueHistoryReason,
 };
 
 async function resolveJobOrFamilyId(targetId: string) {
@@ -459,19 +702,6 @@ async function buildFamilyKiviatsForJobs(
 
     return entries;
 }
-
-const resolveUserTimezone = async (userId: string, timezone?: string): Promise<string> => {
-    if (timezone !== undefined) {
-        return normalizeTimezone(timezone);
-    }
-
-    const user = await prisma.user.findUnique({
-        where: {id: userId},
-        select: {timezone: true},
-    });
-
-    return normalizeTimezone(user?.timezone);
-};
 
 // getCurrentUserJob
 export async function getCurrentUserJob(userId: any, lang: string = 'en') {
@@ -2021,30 +2251,1031 @@ async function generateNextQuiz(updatedUserQuiz: any, userJobId: string, userId:
     return updatedUserQuiz;
 }
 
+const computeMedian = (values: number[]) => {
+    if (!values.length) {
+        return 0;
+    }
+    const sorted = [...values].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    if (sorted.length % 2) {
+        return sorted[mid];
+    }
+    return (sorted[mid - 1] + sorted[mid]) / 2;
+};
+
+const buildCompetencyFamilyIdsById = (items: any[]) => {
+    const competencyFamilyIdsById = new Map<string, string[]>();
+    for (const item of items) {
+        const competency = item?.question?.competency;
+        if (!competency?.id) {
+            continue;
+        }
+        const familyIds = Array.isArray(competency.families)
+            ? competency.families.map((family: any) => family.id)
+            : [];
+        if (familyIds.length) {
+            competencyFamilyIdsById.set(competency.id, familyIds);
+        }
+    }
+    return competencyFamilyIdsById;
+};
+
+const validateQuizAnswersPayload = (items: any[], answers: AnswerInput[]) => {
+    const expectedQuestionIds = items.map((item: any) => item.questionId);
+    const expectedSet = new Set(expectedQuestionIds);
+
+    if (answers.length !== expectedQuestionIds.length) {
+        throw buildServiceError("Le nombre de réponses ne correspond pas au quiz.", 400);
+    }
+
+    const payloadQuestionIds = answers.map((answer) => answer.questionId);
+    const payloadSet = new Set(payloadQuestionIds);
+    if (payloadSet.size !== payloadQuestionIds.length) {
+        throw buildServiceError("Le payload contient des questionId dupliqués.", 400);
+    }
+    if (payloadSet.size !== expectedSet.size || !payloadQuestionIds.every((id) => expectedSet.has(id))) {
+        throw buildServiceError("Les questions ne correspondent pas au quiz.", 400);
+    }
+
+    const itemByQuestionId = new Map(items.map((item: any) => [item.questionId, item]));
+
+    for (const answer of answers) {
+        const item = itemByQuestionId.get(answer.questionId);
+        if (!item) {
+            throw buildServiceError(`Question inconnue: ${answer.questionId}`, 400);
+        }
+        const question = item.question;
+        const responseIds = Array.isArray(answer.responseIds) ? answer.responseIds : [];
+        const freeTextAnswer = typeof answer.freeTextAnswer === 'string' ? answer.freeTextAnswer.trim() : '';
+
+        if (typeof answer.timeToAnswer !== 'number') {
+            throw buildServiceError(`timeToAnswer invalide pour la question ${answer.questionId}`, 400);
+        }
+
+        if (question.type === QuizQuestionType.single_choice || question.type === QuizQuestionType.true_false) {
+            if (responseIds.length !== 1) {
+                throw buildServiceError(`Réponse invalide pour la question ${answer.questionId}`, 400);
+            }
+        } else if (question.type === QuizQuestionType.multiple_choice) {
+            if (responseIds.length < 1) {
+                throw buildServiceError(`Réponse invalide pour la question ${answer.questionId}`, 400);
+            }
+        } else if (
+            question.type === QuizQuestionType.short_answer
+            || question.type === QuizQuestionType.fill_in_the_blank
+        ) {
+            if (!freeTextAnswer) {
+                throw buildServiceError(`Réponse texte manquante pour la question ${answer.questionId}`, 400);
+            }
+        }
+
+        if (
+            question.type === QuizQuestionType.single_choice
+            || question.type === QuizQuestionType.multiple_choice
+            || question.type === QuizQuestionType.true_false
+        ) {
+            const validResponseIds = new Set((question.responses ?? []).map((r: any) => r.id));
+            for (const responseId of responseIds) {
+                if (!validResponseIds.has(responseId)) {
+                    throw buildServiceError(`Réponse invalide pour la question ${answer.questionId}`, 400);
+                }
+            }
+        }
+    }
+
+    return itemByQuestionId;
+};
+
+const buildResolvedAnswerFromStoredAnswer = (answer: any, item: any): ResolvedAnswer => {
+    const question = item.question;
+    return {
+        answerId: answer.id,
+        questionId: answer.questionId,
+        competencyId: question.competencyId,
+        item,
+        question,
+        points: getEffectivePoints(item, question),
+        isCorrect: Boolean(answer.isCorrect),
+        score: Number(answer.score ?? 0),
+        timeToAnswer: Number(answer.timeToAnswer ?? 0),
+        responseIds: (answer.options ?? []).map((option: any) => option.responseId),
+        freeTextAnswer: answer.freeTextAnswer ?? null,
+    };
+};
+
+const isSubmittedAnswerCorrect = (question: any, responseIds: string[], freeTextAnswer: string) => {
+    if (
+        question.type === QuizQuestionType.single_choice
+        || question.type === QuizQuestionType.true_false
+    ) {
+        const selected = question.responses.find((response: any) => response.id === responseIds[0]);
+        return Boolean(selected?.isCorrect);
+    }
+
+    if (question.type === QuizQuestionType.multiple_choice) {
+        const correctIds = question.responses.filter((response: any) => response.isCorrect).map((response: any) => response.id);
+        const selectedSet = new Set(responseIds);
+        return selectedSet.size === correctIds.length
+            && correctIds.every((id: string) => selectedSet.has(id));
+    }
+
+    if (
+        question.type === QuizQuestionType.short_answer
+        || question.type === QuizQuestionType.fill_in_the_blank
+    ) {
+        const accepted = Array.isArray(question.metadata?.acceptedAnswers)
+            ? question.metadata.acceptedAnswers
+            : [];
+        const normalized = freeTextAnswer.toLowerCase();
+        const acceptedNormalized = accepted.map((value: string) => value.trim().toLowerCase());
+        return acceptedNormalized.includes(normalized);
+    }
+
+    return false;
+};
+
+const buildResolvedAnswerFromSubmission = (rawAnswer: AnswerInput, item: any): ResolvedAnswer => {
+    const question = item.question;
+    const responseIds = Array.isArray(rawAnswer.responseIds) ? rawAnswer.responseIds : [];
+    const freeTextAnswer = typeof rawAnswer.freeTextAnswer === 'string' ? rawAnswer.freeTextAnswer.trim() : '';
+    const points = getEffectivePoints(item, question);
+    const isCorrect = isSubmittedAnswerCorrect(question, responseIds, freeTextAnswer);
+
+    return {
+        answerId: randomUUID(),
+        questionId: question.id,
+        competencyId: question.competencyId,
+        item,
+        question,
+        points,
+        isCorrect,
+        score: isCorrect ? points : 0,
+        timeToAnswer: Number(rawAnswer.timeToAnswer ?? 0),
+        responseIds,
+        freeTextAnswer: freeTextAnswer || null,
+    };
+};
+
+const persistResolvedAnswers = async (tx: any, userQuizId: string, resolvedAnswers: ResolvedAnswer[]) => {
+    const answerRows = resolvedAnswers.map((resolved) => ({
+        id: resolved.answerId,
+        userQuizId,
+        questionId: resolved.questionId,
+        timeToAnswer: resolved.timeToAnswer ?? 0,
+        freeTextAnswer: resolved.freeTextAnswer,
+        isCorrect: resolved.isCorrect,
+        score: resolved.score,
+    }));
+    await tx.userQuizAnswer.createMany({data: answerRows});
+
+    const optionRows = resolvedAnswers.flatMap((resolved) =>
+        resolved.responseIds.map((responseId) => ({
+            userQuizAnswerId: resolved.answerId,
+            responseId,
+        }))
+    );
+    if (optionRows.length > 0) {
+        await tx.userQuizAnswerOption.createMany({data: optionRows});
+    }
+};
+
+async function resolveAnswersForQuizSubmission(
+    tx: any,
+    userQuiz: any,
+    quiz: any,
+    answers: AnswerInput[],
+) {
+    const items = [...quiz.items].sort((a: any, b: any) => a.index - b.index);
+    const competencyFamilyIdsById = buildCompetencyFamilyIdsById(items);
+    const itemByQuestionId = validateQuizAnswersPayload(items, answers);
+
+    const existingAnswers = await tx.userQuizAnswer.findMany({
+        where: {userQuizId: userQuiz.id},
+        include: {options: true},
+    });
+    const existingQuestionIds = new Set(existingAnswers.map((answer: any) => answer.questionId));
+    const hasFullExistingAnswers =
+        existingAnswers.length === items.length
+        && items.every((item: any) => existingQuestionIds.has(item.questionId));
+
+    if (!hasFullExistingAnswers && existingAnswers.length) {
+        await tx.userQuizAnswerOption.deleteMany({
+            where: {userQuizAnswerId: {in: existingAnswers.map((answer: any) => answer.id)}},
+        });
+        await tx.userQuizAnswer.deleteMany({
+            where: {userQuizId: userQuiz.id},
+        });
+    }
+
+    const resolvedAnswers: ResolvedAnswer[] = [];
+    const resolvedByQuestionId = new Map<string, ResolvedAnswer>();
+
+    if (hasFullExistingAnswers) {
+        for (const answer of existingAnswers) {
+            const item = itemByQuestionId.get(answer.questionId);
+            if (!item) {
+                throw buildServiceError(`Réponse hors quiz: ${answer.questionId}`, 400);
+            }
+            const resolved = buildResolvedAnswerFromStoredAnswer(answer, item);
+            resolvedAnswers.push(resolved);
+            resolvedByQuestionId.set(resolved.questionId, resolved);
+        }
+    } else {
+        for (const rawAnswer of answers) {
+            const item = itemByQuestionId.get(rawAnswer.questionId);
+            if (!item) {
+                throw buildServiceError(`Question inconnue: ${rawAnswer.questionId}`, 400);
+            }
+            const resolved = buildResolvedAnswerFromSubmission(rawAnswer, item);
+            resolvedAnswers.push(resolved);
+            resolvedByQuestionId.set(resolved.questionId, resolved);
+        }
+        await persistResolvedAnswers(tx, userQuiz.id, resolvedAnswers);
+    }
+
+    return {
+        items,
+        competencyFamilyIdsById,
+        resolvedAnswers,
+        resolvedByQuestionId,
+    };
+}
+
+async function resolveEffectiveJobIds(tx: any, resolvedUserJob: any, userQuiz: any) {
+    if (resolvedUserJob.scope !== UserJobScope.JOB_FAMILY) {
+        return [];
+    }
+
+    const snapshotIds = Array.isArray(userQuiz.jobsSnapshot)
+        ? userQuiz.jobsSnapshot.map((id: any) => String(id))
+        : [];
+    if (snapshotIds.length) {
+        return snapshotIds;
+    }
+    if (resolvedUserJob.selectedJobs?.length) {
+        return resolvedUserJob.selectedJobs.map((selection: any) => selection.jobId);
+    }
+    if (!resolvedUserJob.jobFamilyId) {
+        return [];
+    }
+
+    const family = await tx.jobFamily.findUnique({
+        where: {id: resolvedUserJob.jobFamilyId},
+        select: {jobs: {select: {id: true}}},
+    });
+
+    return family?.jobs.map((job: any) => job.id) ?? [];
+}
+
+async function completeUserQuiz(
+    tx: any,
+    userQuiz: any,
+    completedAt: Date,
+    effectiveJobIds: string[],
+    scoreSummary: {
+        totalScore: number;
+        maxScore: number;
+        bonusPoints: number;
+        maxScoreWithBonus: number;
+        percentage: number;
+    },
+) {
+    const userQuizUpdateData: any = {
+        ...scoreSummary,
+        status: UserQuizStatus.COMPLETED,
+        completedAt,
+        startedAt: userQuiz.startedAt ?? completedAt,
+    };
+
+    if (effectiveJobIds.length && (!Array.isArray(userQuiz.jobsSnapshot) || userQuiz.jobsSnapshot.length === 0)) {
+        userQuizUpdateData.jobsSnapshot = effectiveJobIds;
+    }
+
+    return tx.userQuiz.update({
+        where: {id: userQuiz.id},
+        data: userQuizUpdateData,
+    });
+}
+
+async function ensureUserJobCompetencies(tx: any, userJobId: string, competencyIds: string[]) {
+    const existingUjcs = await tx.userJobCompetency.findMany({
+        where: {
+            userJobId,
+            competencyId: {in: competencyIds},
+        },
+    });
+    const existingUjcIds = new Set(existingUjcs.map((ujc: any) => ujc.competencyId));
+    const missingCompetencyIds = competencyIds.filter((id) => !existingUjcIds.has(id));
+
+    if (missingCompetencyIds.length) {
+        await tx.userJobCompetency.createMany({
+            data: missingCompetencyIds.map((competencyId) => ({
+                userJobId,
+                competencyId,
+            })),
+            skipDuplicates: true,
+        });
+
+        return tx.userJobCompetency.findMany({
+            where: {
+                userJobId,
+                competencyId: {in: competencyIds},
+            },
+        });
+    }
+
+    return existingUjcs;
+}
+
+const buildCompetencyStateMap = (userJobCompetencies: any[]) => {
+    const competencyState = new Map<string, CompetencyState>();
+
+    for (const ujc of userJobCompetencies) {
+        competencyState.set(ujc.competencyId, {
+            ujc,
+            theta: Number(ujc.theta ?? 0),
+            thetaVar: Number(ujc.thetaVar ?? 1),
+            thetaBefore: null,
+            thetaUpdatedAt: ujc.thetaUpdatedAt ?? null,
+            halfLifeDays: Number(ujc.halfLifeDays ?? 1),
+            halfLifeBefore: Number(ujc.halfLifeDays ?? 1),
+            halfLifeAfter: Number(ujc.halfLifeDays ?? 1),
+            lastPracticedAt: ujc.lastPracticedAt ?? null,
+            hlrUpdatedAt: ujc.hlrUpdatedAt ?? null,
+        });
+    }
+
+    return competencyState;
+};
+
+const applyIrtUpdatesToCompetencyState = (
+    items: any[],
+    resolvedByQuestionId: Map<string, ResolvedAnswer>,
+    competencyState: Map<string, CompetencyState>,
+    completedAt: Date,
+) => {
+    for (const item of items) {
+        const resolved = resolvedByQuestionId.get(item.questionId);
+        if (!resolved) {
+            continue;
+        }
+        const state = competencyState.get(resolved.competencyId);
+        if (!state) {
+            continue;
+        }
+        if (state.thetaBefore === null) {
+            state.thetaBefore = state.theta;
+        }
+        const p = sigmoid(state.theta - Number(resolved.question.irtB ?? 0));
+        const y = resolved.isCorrect ? 1 : 0;
+        const currentVar = state.thetaVar > 0 ? state.thetaVar : 1;
+        const learningRate = getAdaptiveIrtLearningRate(currentVar);
+        state.theta = state.theta + learningRate * (y - p);
+        const info = p * (1 - p);
+        state.thetaVar = 1 / (1 / currentVar + info);
+        state.thetaUpdatedAt = completedAt;
+    }
+};
+
+async function loadRelevantFamilyContext(tx: any, resolvedUserJob: any, effectiveJobIds: string[]) {
+    const relevantJobIds =
+        resolvedUserJob.scope === UserJobScope.JOB
+            ? resolvedUserJob.jobId
+                ? [resolvedUserJob.jobId]
+                : []
+            : effectiveJobIds.length
+                ? effectiveJobIds
+                : resolvedUserJob.selectedJobs?.map((selection: any) => selection.jobId) ?? [];
+
+    const relevantJobs = relevantJobIds.length
+        ? await tx.job.findMany({
+            where: {id: {in: relevantJobIds}},
+            select: {
+                id: true,
+                competenciesFamilies: {
+                    select: {id: true},
+                },
+                competencies: {
+                    select: {
+                        id: true,
+                        families: {
+                            select: {id: true},
+                        },
+                    },
+                },
+            },
+        })
+        : [];
+
+    const relevantFamilyIds = new Set<string>();
+    const competencyIdsByFamily = new Map<string, Set<string>>();
+    for (const job of relevantJobs) {
+        for (const family of job.competenciesFamilies) {
+            relevantFamilyIds.add(family.id);
+            if (!competencyIdsByFamily.has(family.id)) {
+                competencyIdsByFamily.set(family.id, new Set<string>());
+            }
+        }
+        for (const competency of job.competencies) {
+            for (const family of competency.families) {
+                relevantFamilyIds.add(family.id);
+                const familyCompetencies = competencyIdsByFamily.get(family.id) ?? new Set<string>();
+                familyCompetencies.add(competency.id);
+                competencyIdsByFamily.set(family.id, familyCompetencies);
+            }
+        }
+    }
+
+    const families = relevantFamilyIds.size
+        ? await tx.competenciesFamily.findMany({
+            where: {id: {in: Array.from(relevantFamilyIds)}},
+            select: {id: true, name: true, slug: true},
+            orderBy: {slug: 'asc'},
+        })
+        : [];
+    const familyIds = families.map((family: any) => family.id);
+
+    const targetValuesByFamily = new Map<string, FamilyProgressionTargets>();
+    if (resolvedUserJob.jobId) {
+        const jobKiviats = await tx.jobKiviat.findMany({
+            where: {
+                jobId: resolvedUserJob.jobId,
+                competenciesFamilyId: {in: familyIds},
+                level: {
+                    in: [
+                        JobProgressionLevel.BEGINNER,
+                        JobProgressionLevel.JUNIOR,
+                        JobProgressionLevel.MIDLEVEL,
+                        JobProgressionLevel.SENIOR,
+                    ],
+                },
+            },
+            select: {competenciesFamilyId: true, level: true, radarScore0to5: true},
+        });
+        for (const familyId of familyIds) {
+            const values = jobKiviats.filter((k: any) => k.competenciesFamilyId === familyId);
+            if (!values.length) {
+                continue;
+            }
+            const getValue = (level: JobProgressionLevel) =>
+                Number(values.find((k: any) => k.level === level)?.radarScore0to5 ?? 0);
+            targetValuesByFamily.set(familyId, {
+                beginner: getValue(JobProgressionLevel.BEGINNER),
+                junior: getValue(JobProgressionLevel.JUNIOR),
+                mid: getValue(JobProgressionLevel.MIDLEVEL),
+                senior: getValue(JobProgressionLevel.SENIOR),
+            });
+        }
+    } else if (resolvedUserJob.scope === UserJobScope.JOB_FAMILY && resolvedUserJob.selectedJobs?.length) {
+        const selectedJobIds = resolvedUserJob.selectedJobs.map((selection: any) => selection.jobId);
+        const jobKiviats = await tx.jobKiviat.findMany({
+            where: {
+                jobId: {in: selectedJobIds},
+                competenciesFamilyId: {in: familyIds},
+                level: {
+                    in: [
+                        JobProgressionLevel.BEGINNER,
+                        JobProgressionLevel.JUNIOR,
+                        JobProgressionLevel.MIDLEVEL,
+                        JobProgressionLevel.SENIOR,
+                    ],
+                },
+            },
+            select: {competenciesFamilyId: true, level: true, radarScore0to5: true},
+        });
+        for (const familyId of familyIds) {
+            const entries = jobKiviats.filter((k: any) => k.competenciesFamilyId === familyId);
+            if (!entries.length) {
+                continue;
+            }
+            const avg = (level: JobProgressionLevel) => {
+                const values = entries
+                    .filter((k: any) => k.level === level)
+                    .map((k: any) => Number(k.radarScore0to5));
+                return values.length ? values.reduce((sum: number, v: number) => sum + v, 0) / values.length : 0;
+            };
+            targetValuesByFamily.set(familyId, {
+                beginner: avg(JobProgressionLevel.BEGINNER),
+                junior: avg(JobProgressionLevel.JUNIOR),
+                mid: avg(JobProgressionLevel.MIDLEVEL),
+                senior: avg(JobProgressionLevel.SENIOR),
+            });
+        }
+    }
+
+    return {
+        families,
+        competencyIdsByFamily,
+        targetValuesByFamily,
+    };
+}
+
+async function applyCompetencyProgressUpdates(
+    tx: any,
+    {
+        quiz,
+        updatedUserQuizId,
+        resolvedUserJob,
+        effectiveJobIds,
+        competencyIds,
+        competencyAgg,
+        competencyState,
+        completedAt,
+    }: {
+        quiz: any;
+        updatedUserQuizId: string;
+        resolvedUserJob: any;
+        effectiveJobIds: string[];
+        competencyIds: string[];
+        competencyAgg: Map<string, CompetencyAggregate>;
+        competencyState: Map<string, CompetencyState>;
+        completedAt: Date;
+    },
+) {
+    const bRefRows = await tx.quizQuestion.findMany({
+        where: {
+            competencyId: {in: competencyIds},
+            isBankActive: true,
+        },
+        select: {competencyId: true, irtB: true},
+    });
+    const bRefValues = new Map<string, number[]>();
+    for (const row of bRefRows) {
+        const list = bRefValues.get(row.competencyId) ?? [];
+        list.push(Number(row.irtB ?? 0));
+        bRefValues.set(row.competencyId, list);
+    }
+
+    const pendingHistoryCreates: any[] = [];
+    const ratingInputs = new Map<string, {ujcId: string; competencyId: string; masteryNow: number}>();
+
+    for (const [competencyId, state] of competencyState.entries()) {
+        const agg = competencyAgg.get(competencyId);
+        if (!agg) {
+            continue;
+        }
+
+        const pSession = agg.totalCount > 0 ? agg.correctCount / agg.totalCount : 0;
+        const lastPracticedAt = state.lastPracticedAt;
+        const lagSecondsSincePrev = lastPracticedAt
+            ? Math.max(0, Math.round((completedAt.getTime() - lastPracticedAt.getTime()) / 1000))
+            : null;
+
+        const nextHalfLife = computeNextHalfLifeDays(
+            state.halfLifeDays,
+            pSession,
+            lagSecondsSincePrev,
+        );
+        state.halfLifeBefore = state.halfLifeDays;
+        state.halfLifeAfter = nextHalfLife;
+        state.halfLifeDays = nextHalfLife;
+        state.lastPracticedAt = completedAt;
+        state.hlrUpdatedAt = completedAt;
+
+        const bRef = computeMedian(bRefValues.get(competencyId) ?? []);
+        const pSkill = sigmoid(state.theta - bRef);
+        const masteryNow = pSkill;
+        const mastery30d = pSkill * Math.pow(2, -30 / nextHalfLife);
+
+        const newCurrentScore = Number(state.ujc.currentScore ?? 0) + agg.scorePoints;
+        const newMaxScore = Number(state.ujc.maxScore ?? 0) + agg.maxPoints;
+        const newPercentage = newMaxScore > 0 ? (newCurrentScore / newMaxScore) * 100 : 0;
+        const bestScore = Math.max(Number(state.ujc.bestScore ?? 0), agg.scorePoints);
+
+        await tx.userJobCompetency.update({
+            where: {id: state.ujc.id},
+            data: {
+                currentScore: newCurrentScore,
+                maxScore: newMaxScore,
+                percentage: newPercentage,
+                attemptsCount: Number(state.ujc.attemptsCount ?? 0) + 1,
+                bestScore,
+                lastQuizAt: completedAt,
+                theta: state.theta,
+                thetaVar: state.thetaVar,
+                thetaUpdatedAt: state.thetaUpdatedAt ?? completedAt,
+                halfLifeDays: state.halfLifeDays,
+                lastPracticedAt: state.lastPracticedAt,
+                hlrUpdatedAt: state.hlrUpdatedAt,
+                masteryNow,
+                mastery30d,
+            },
+        });
+
+        ratingInputs.set(competencyId, {
+            ujcId: state.ujc.id,
+            competencyId,
+            masteryNow,
+        });
+
+        const featuresSnapshot: Record<string, unknown> = {
+            k: agg.totalCount,
+            r: agg.correctCount,
+            p_session: pSession,
+            avgTime: agg.totalCount ? agg.totalTime / agg.totalCount : 0,
+            meanB: agg.itemCount ? agg.sumB / agg.itemCount : 0,
+            theta_before: state.thetaBefore ?? state.theta,
+            theta_var_before: Number(state.ujc.thetaVar ?? 1),
+            theta_var_after: state.thetaVar,
+            attempts_total: Number(state.ujc.attemptsCount ?? 0),
+            lag_days: lagSecondsSincePrev === null ? null : lagSecondsSincePrev / SECONDS_PER_DAY,
+            quizId: quiz.id,
+            scope: resolvedUserJob.scope,
+        };
+
+        if (resolvedUserJob.scope === UserJobScope.JOB_FAMILY) {
+            featuresSnapshot.effectiveJobIds = effectiveJobIds;
+        }
+
+        pendingHistoryCreates.push({
+            competencyId,
+            data: {
+                userJobCompetencyId: state.ujc.id,
+                userQuizId: updatedUserQuizId,
+                score: agg.correctCount,
+                maxScore: agg.totalCount,
+                percentage: pSession,
+                lagSecondsSincePrev,
+                featuresSnapshot,
+                thetaBefore: state.thetaBefore ?? state.theta,
+                thetaAfter: state.theta,
+                halfLifeBeforeDays: state.halfLifeBefore,
+                halfLifeAfterDays: state.halfLifeAfter,
+                createdAt: completedAt,
+            },
+        });
+    }
+
+    return {
+        pendingHistoryCreates,
+        ratingInputs,
+    };
+}
+
+async function loadMasteryByAllCompetencyId(
+    tx: any,
+    userJobId: string,
+    families: any[],
+    competencyIdsByFamily: Map<string, Set<string>>,
+) {
+    const allCompetencyIds = Array.from(
+        new Set(
+            families.flatMap((family: any) =>
+                Array.from(competencyIdsByFamily.get(family.id) ?? []),
+            ),
+        ),
+    );
+
+    const allUjcs = await tx.userJobCompetency.findMany({
+        where: {
+            userJobId,
+            competencyId: {in: allCompetencyIds},
+        },
+        select: {competencyId: true, mastery30d: true, masteryNow: true},
+    });
+
+    return new Map<string, {mastery30d: number; masteryNow: number}>(
+        allUjcs.map((ujc: any) => [
+            ujc.competencyId,
+            {
+                mastery30d: Number(ujc.mastery30d ?? 0),
+                masteryNow: Number(ujc.masteryNow ?? ujc.mastery30d ?? 0),
+            },
+        ]),
+    );
+}
+
+const resolveFamilyProgressionLevel = (
+    radarScore0to5: number,
+    targets: FamilyProgressionTargets | undefined,
+): JobProgressionLevel | null => {
+    if (!targets) {
+        return null;
+    }
+    if (radarScore0to5 <= targets.beginner) {
+        return JobProgressionLevel.BEGINNER;
+    }
+    if (radarScore0to5 <= targets.junior) {
+        return JobProgressionLevel.JUNIOR;
+    }
+    if (radarScore0to5 <= targets.mid) {
+        return JobProgressionLevel.MIDLEVEL;
+    }
+    return JobProgressionLevel.SENIOR;
+};
+
+async function upsertRadarRows(
+    tx: any,
+    {
+        families,
+        competencyIdsByFamily,
+        masteryByAllCompetencyId,
+        masteryBlendWeight,
+        targetValuesByFamily,
+        resolvedUserJobId,
+        updatedUserQuizId,
+        completedAt,
+    }: {
+        families: any[];
+        competencyIdsByFamily: Map<string, Set<string>>;
+        masteryByAllCompetencyId: Map<string, {mastery30d: number; masteryNow: number}>;
+        masteryBlendWeight: number;
+        targetValuesByFamily: Map<string, FamilyProgressionTargets>;
+        resolvedUserJobId: string;
+        updatedUserQuizId: string;
+        completedAt: Date;
+    },
+) {
+    const radarRows = [];
+
+    for (const family of families) {
+        const competencyIdsForFamily = Array.from(competencyIdsByFamily.get(family.id) ?? []);
+        const {
+            rawScore0to10,
+            radarScore0to5,
+            continuous0to10,
+            masteryAvg0to1,
+        } = computeFamilyKiviatScores(
+            competencyIdsForFamily,
+            masteryByAllCompetencyId,
+            masteryBlendWeight,
+        );
+        const level = resolveFamilyProgressionLevel(radarScore0to5, targetValuesByFamily.get(family.id));
+
+        const userJobKiviat = await tx.userJobKiviat.upsert({
+            where: {
+                userJobId_competenciesFamilyId: {
+                    userJobId: resolvedUserJobId,
+                    competenciesFamilyId: family.id,
+                },
+            },
+            update: {
+                rawScore0to10,
+                radarScore0to5,
+                continuous0to10,
+                masteryAvg0to1,
+                level,
+            },
+            create: {
+                userJobId: resolvedUserJobId,
+                competenciesFamilyId: family.id,
+                rawScore0to10,
+                radarScore0to5,
+                continuous0to10,
+                masteryAvg0to1,
+                level,
+            },
+        });
+
+        await tx.userJobKiviatHistory.create({
+            data: {
+                rawScore0to10,
+                radarScore0to5,
+                continuous0to10,
+                masteryAvg0to1,
+                level,
+                createdAt: completedAt,
+                userJobKiviat: {connect: {id: userJobKiviat.id}},
+                userQuiz: {connect: {id: updatedUserQuizId}},
+            },
+        });
+
+        radarRows.push(userJobKiviat);
+    }
+
+    return radarRows;
+}
+
+async function applyCompetencyRatingsAndHistories(
+    tx: any,
+    {
+        resolvedUserJobId,
+        nextTier,
+        tierChanged,
+        ratingInputs,
+        competencyFamilyIdsById,
+        targetValuesByFamily,
+        pendingHistoryCreates,
+    }: {
+        resolvedUserJobId: string;
+        nextTier: LeagueTier;
+        tierChanged: boolean;
+        ratingInputs: Map<string, {ujcId: string; competencyId: string; masteryNow: number}>;
+        competencyFamilyIdsById: Map<string, string[]>;
+        targetValuesByFamily: Map<string, FamilyProgressionTargets>;
+        pendingHistoryCreates: any[];
+    },
+) {
+    const progressionLevel = mapLeagueTierToProgressionLevel(nextTier);
+    const ratingCompetencyIds = tierChanged ? [] : Array.from(ratingInputs.keys());
+    const ratingRows = await tx.userJobCompetency.findMany({
+        where: {
+            userJobId: resolvedUserJobId,
+            ...(tierChanged ? {} : {competencyId: {in: ratingCompetencyIds}}),
+        },
+        select: {
+            id: true,
+            competencyId: true,
+            masteryNow: true,
+            competency: {select: {families: {select: {id: true}}}},
+        },
+    });
+
+    const ratingByCompetencyId = new Map<string, CompetencyRating>();
+    for (const row of ratingRows) {
+        const familyIdsFromQuiz = competencyFamilyIdsById.get(row.competencyId) ?? [];
+        const familyIdsFromDb = row.competency?.families?.map((family: any) => family.id) ?? [];
+        const familyIds = familyIdsFromQuiz.length ? familyIdsFromQuiz : familyIdsFromDb;
+
+        let bestTarget: number | null = null;
+        for (const familyId of familyIds) {
+            const target = getTargetForProgressionLevel(targetValuesByFamily.get(familyId), progressionLevel);
+            if (target === null) {
+                continue;
+            }
+            bestTarget = bestTarget === null ? target : Math.max(bestTarget, target);
+        }
+
+        const rating = computeCompetencyRating(Number(row.masteryNow ?? 0), bestTarget);
+        ratingByCompetencyId.set(row.competencyId, rating);
+
+        await tx.userJobCompetency.update({
+            where: {id: row.id},
+            data: {rating},
+        });
+    }
+
+    for (const entry of pendingHistoryCreates) {
+        const rating = ratingByCompetencyId.get(entry.competencyId) ?? CompetencyRating.MOYEN;
+        await tx.userJobCompetencyHistory.create({
+            data: {
+                ...entry.data,
+                rating,
+            },
+        });
+    }
+}
+
+async function persistLeagueState(
+    tx: any,
+    {
+        resolvedUserJobId,
+        previousTier,
+        previousPoints,
+        nextTier,
+        nextLeaguePoints,
+        completedAt,
+    }: {
+        resolvedUserJobId: string;
+        previousTier: LeagueTier | null | undefined;
+        previousPoints: number;
+        nextTier: LeagueTier;
+        nextLeaguePoints: number;
+        completedAt: Date;
+    },
+) {
+    const tierChanged = previousTier !== nextTier;
+    const userJobUpdateData: any = {
+        leagueTier: nextTier,
+        leaguePoints: nextLeaguePoints,
+    };
+    if (tierChanged) {
+        userJobUpdateData.lastLeagueChange = completedAt;
+    }
+
+    await tx.userJob.update({
+        where: {id: resolvedUserJobId},
+        data: userJobUpdateData,
+    });
+
+    if (tierChanged) {
+        await tx.userJobLeagueHistory.create({
+            data: {
+                userJobId: resolvedUserJobId,
+                fromTier: previousTier,
+                toTier: nextTier,
+                deltaPoints: nextLeaguePoints - previousPoints,
+                reason: getLeagueHistoryReason(previousTier, nextTier),
+                createdAt: completedAt,
+            },
+        });
+    }
+
+    return tierChanged;
+}
+
+async function applyCompetencyAndLeagueUpdates(
+    tx: any,
+    {
+        quiz,
+        updatedUserQuiz,
+        resolvedUserJob,
+        effectiveJobIds,
+        items,
+        resolvedAnswers,
+        resolvedByQuestionId,
+        completedAt,
+        competencyFamilyIdsById,
+    }: {
+        quiz: any;
+        updatedUserQuiz: any;
+        resolvedUserJob: any;
+        effectiveJobIds: string[];
+        items: any[];
+        resolvedAnswers: ResolvedAnswer[];
+        resolvedByQuestionId: Map<string, ResolvedAnswer>;
+        completedAt: Date;
+        competencyFamilyIdsById: Map<string, string[]>;
+    },
+) {
+    const competencyAgg = buildCompetencyAggregates(resolvedAnswers);
+    const competencyIds = Array.from(competencyAgg.keys());
+    if (!competencyIds.length) {
+        throw buildServiceError("Aucune compétence trouvée pour ce quiz.", 400);
+    }
+
+    const userJobCompetencies = await ensureUserJobCompetencies(tx, resolvedUserJob.id, competencyIds);
+    const competencyState = buildCompetencyStateMap(userJobCompetencies);
+    applyIrtUpdatesToCompetencyState(items, resolvedByQuestionId, competencyState, completedAt);
+
+    const {families, competencyIdsByFamily, targetValuesByFamily} = await loadRelevantFamilyContext(
+        tx,
+        resolvedUserJob,
+        effectiveJobIds,
+    );
+
+    const {pendingHistoryCreates, ratingInputs} = await applyCompetencyProgressUpdates(tx, {
+        quiz,
+        updatedUserQuizId: updatedUserQuiz.id,
+        resolvedUserJob,
+        effectiveJobIds,
+        competencyIds,
+        competencyAgg,
+        competencyState,
+        completedAt,
+    });
+
+    const masteryByAllCompetencyId = await loadMasteryByAllCompetencyId(
+        tx,
+        resolvedUserJob.id,
+        families,
+        competencyIdsByFamily,
+    );
+
+    const daysSinceStart = resolvedUserJob.createdAt
+        ? (completedAt.getTime() - new Date(resolvedUserJob.createdAt).getTime()) / (1000 * 60 * 60 * 24)
+        : 0;
+    const masteryBlendWeight = clamp(1 - daysSinceStart / 30, 0, 1);
+
+    const radarRows = await upsertRadarRows(tx, {
+        families,
+        competencyIdsByFamily,
+        masteryByAllCompetencyId,
+        masteryBlendWeight,
+        targetValuesByFamily,
+        resolvedUserJobId: resolvedUserJob.id,
+        updatedUserQuizId: updatedUserQuiz.id,
+        completedAt,
+    });
+
+    const {nextTier, nextLeaguePoints} = resolveLeagueFromRadarRows(radarRows);
+    await applyCompetencyRatingsAndHistories(tx, {
+        resolvedUserJobId: resolvedUserJob.id,
+        nextTier,
+        tierChanged: resolvedUserJob.leagueTier !== nextTier,
+        ratingInputs,
+        competencyFamilyIdsById,
+        targetValuesByFamily,
+        pendingHistoryCreates,
+    });
+
+    await persistLeagueState(tx, {
+        resolvedUserJobId: resolvedUserJob.id,
+        previousTier: resolvedUserJob.leagueTier,
+        previousPoints: resolvedUserJob.leaguePoints ?? 0,
+        nextTier,
+        nextLeaguePoints,
+        completedAt,
+    });
+
+    return {
+        radarRows,
+        nextTier,
+        nextLeaguePoints,
+    };
+}
+
 export const saveQuizAnswersAndComplete = async (
     jobOrFamilyId: string,
     quizId: string,
     userId: string,
     answers: AnswerInput[],
     doneAt: string,
-    timezone: string = 'UTC',
+    timezone?: string,
     lang: string = 'en',
 ) => {
     const completedAt = doneAt ? new Date(doneAt) : new Date();
-
-    type ResolvedAnswer = {
-        answerId: string;
-        questionId: string;
-        competencyId: string;
-        item: any;
-        question: any;
-        points: number;
-        isCorrect: boolean;
-        score: number;
-        timeToAnswer: number;
-        responseIds: string[];
-        freeTextAnswer: string | null;
-    };
+    const effectiveTimezone = await resolveUserTimezone(userId, timezone);
 
     const {
         updatedUserQuiz,
@@ -2170,844 +3401,47 @@ export const saveQuizAnswersAndComplete = async (
             throw buildServiceError("Les réponses du quiz sont requises.", 400);
         }
 
-        const items = [...quiz.items].sort((a: any, b: any) => a.index - b.index);
-        const competencyFamilyIdsById = new Map<string, string[]>();
-        for (const item of items) {
-            const competency = item?.question?.competency;
-            if (!competency?.id) continue;
-            const familyIds = Array.isArray(competency.families)
-                ? competency.families.map((family: any) => family.id)
-                : [];
-            if (familyIds.length) {
-                competencyFamilyIdsById.set(competency.id, familyIds);
-            }
-        }
-        const expectedQuestionIds = items.map((item: any) => item.questionId);
-        const expectedSet = new Set(expectedQuestionIds);
+        const {
+            items,
+            competencyFamilyIdsById,
+            resolvedAnswers,
+            resolvedByQuestionId,
+        } = await resolveAnswersForQuizSubmission(tx, userQuiz, quiz, answers);
 
-        if (answers.length !== expectedQuestionIds.length) {
-            throw buildServiceError("Le nombre de réponses ne correspond pas au quiz.", 400);
-        }
-
-        const payloadQuestionIds = answers.map((answer) => answer.questionId);
-        const payloadSet = new Set(payloadQuestionIds);
-        if (payloadSet.size !== payloadQuestionIds.length) {
-            throw buildServiceError("Le payload contient des questionId dupliqués.", 400);
-        }
-        if (payloadSet.size !== expectedSet.size || !payloadQuestionIds.every((id) => expectedSet.has(id))) {
-            throw buildServiceError("Les questions ne correspondent pas au quiz.", 400);
-        }
-
-        const itemByQuestionId = new Map(items.map((item: any) => [item.questionId, item]));
-
-        for (const answer of answers) {
-            const item = itemByQuestionId.get(answer.questionId);
-            if (!item) {
-                throw buildServiceError(`Question inconnue: ${answer.questionId}`, 400);
-            }
-            const question = item.question;
-            const responseIds = Array.isArray(answer.responseIds) ? answer.responseIds : [];
-            const freeTextAnswer = typeof answer.freeTextAnswer === 'string' ? answer.freeTextAnswer.trim() : '';
-
-            if (typeof answer.timeToAnswer !== 'number') {
-                throw buildServiceError(`timeToAnswer invalide pour la question ${answer.questionId}`, 400);
-            }
-
-            if (question.type === QuizQuestionType.single_choice || question.type === QuizQuestionType.true_false) {
-                if (responseIds.length !== 1) {
-                    throw buildServiceError(`Réponse invalide pour la question ${answer.questionId}`, 400);
-                }
-            } else if (question.type === QuizQuestionType.multiple_choice) {
-                if (responseIds.length < 1) {
-                    throw buildServiceError(`Réponse invalide pour la question ${answer.questionId}`, 400);
-                }
-            } else if (
-                question.type === QuizQuestionType.short_answer
-                || question.type === QuizQuestionType.fill_in_the_blank
-            ) {
-                if (!freeTextAnswer) {
-                    throw buildServiceError(`Réponse texte manquante pour la question ${answer.questionId}`, 400);
-                }
-            }
-
-            if (
-                question.type === QuizQuestionType.single_choice
-                || question.type === QuizQuestionType.multiple_choice
-                || question.type === QuizQuestionType.true_false
-            ) {
-                const validResponseIds = new Set((question.responses ?? []).map((r: any) => r.id));
-                for (const responseId of responseIds) {
-                    if (!validResponseIds.has(responseId)) {
-                        throw buildServiceError(`Réponse invalide pour la question ${answer.questionId}`, 400);
-                    }
-                }
-            }
-        }
-
-        const existingAnswers = await tx.userQuizAnswer.findMany({
-            where: {userQuizId: userQuiz.id},
-            include: {options: true},
-        });
-        const existingQuestionIds = new Set(existingAnswers.map((answer: any) => answer.questionId));
-        const hasFullExistingAnswers =
-            existingAnswers.length === expectedQuestionIds.length
-            && expectedQuestionIds.every((id) => existingQuestionIds.has(id));
-
-        if (!hasFullExistingAnswers && existingAnswers.length) {
-            await tx.userQuizAnswerOption.deleteMany({
-                where: {userQuizAnswerId: {in: existingAnswers.map((answer: any) => answer.id)}},
-            });
-            await tx.userQuizAnswer.deleteMany({
-                where: {userQuizId: userQuiz.id},
-            });
-        }
-
-        const resolvedAnswers: ResolvedAnswer[] = [];
-        const resolvedByQuestionId = new Map<string, ResolvedAnswer>();
-
-        if (hasFullExistingAnswers) {
-            for (const answer of existingAnswers) {
-                const item = itemByQuestionId.get(answer.questionId);
-                if (!item) {
-                    throw buildServiceError(`Réponse hors quiz: ${answer.questionId}`, 400);
-                }
-                const question = item.question;
-                const points = getEffectivePoints(item, question);
-                const resolved: ResolvedAnswer = {
-                    answerId: answer.id,
-                    questionId: answer.questionId,
-                    competencyId: question.competencyId,
-                    item,
-                    question,
-                    points,
-                    isCorrect: Boolean(answer.isCorrect),
-                    score: Number(answer.score ?? 0),
-                    timeToAnswer: Number(answer.timeToAnswer ?? 0),
-                    responseIds: (answer.options ?? []).map((option: any) => option.responseId),
-                    freeTextAnswer: answer.freeTextAnswer ?? null,
-                };
-                resolvedAnswers.push(resolved);
-                resolvedByQuestionId.set(resolved.questionId, resolved);
-            }
-        } else {
-            for (const rawAnswer of answers) {
-                const item = itemByQuestionId.get(rawAnswer.questionId);
-                if (!item) {
-                    throw buildServiceError(`Question inconnue: ${rawAnswer.questionId}`, 400);
-                }
-                const question = item.question;
-                const responseIds = Array.isArray(rawAnswer.responseIds) ? rawAnswer.responseIds : [];
-                const freeTextAnswer = typeof rawAnswer.freeTextAnswer === 'string' ? rawAnswer.freeTextAnswer.trim() : '';
-                const points = getEffectivePoints(item, question);
-
-                let isCorrect = false;
-
-                if (
-                    question.type === QuizQuestionType.single_choice
-                    || question.type === QuizQuestionType.true_false
-                ) {
-                    const selected = question.responses.find((r: any) => r.id === responseIds[0]);
-                    isCorrect = Boolean(selected?.isCorrect);
-                } else if (question.type === QuizQuestionType.multiple_choice) {
-                    const correctIds = question.responses.filter((r: any) => r.isCorrect).map((r: any) => r.id);
-                    const selectedSet = new Set(responseIds);
-                    const correctSet = new Set(correctIds);
-                    isCorrect = selectedSet.size === correctSet.size
-                        && correctIds.every((id: string) => selectedSet.has(id));
-                } else if (
-                    question.type === QuizQuestionType.short_answer
-                    || question.type === QuizQuestionType.fill_in_the_blank
-                ) {
-                    const accepted = Array.isArray(question.metadata?.acceptedAnswers)
-                        ? question.metadata.acceptedAnswers
-                        : [];
-                    const normalized = freeTextAnswer.toLowerCase();
-                    const acceptedNormalized = accepted.map((value: string) => value.trim().toLowerCase());
-                    isCorrect = acceptedNormalized.includes(normalized);
-                }
-
-                const score = isCorrect ? points : 0;
-                const resolved: ResolvedAnswer = {
-                    answerId: randomUUID(),
-                    questionId: question.id,
-                    competencyId: question.competencyId,
-                    item,
-                    question,
-                    points,
-                    isCorrect,
-                    score,
-                    timeToAnswer: Number(rawAnswer.timeToAnswer ?? 0),
-                    responseIds,
-                    freeTextAnswer: freeTextAnswer || null,
-                };
-                resolvedAnswers.push(resolved);
-                resolvedByQuestionId.set(resolved.questionId, resolved);
-            }
-
-            const answerRows = resolvedAnswers.map((resolved) => ({
-                id: resolved.answerId,
-                userQuizId: userQuiz.id,
-                questionId: resolved.questionId,
-                timeToAnswer: resolved.timeToAnswer ?? 0,
-                freeTextAnswer: resolved.freeTextAnswer,
-                isCorrect: resolved.isCorrect,
-                score: resolved.score,
-            }));
-            await tx.userQuizAnswer.createMany({data: answerRows});
-
-            const optionRows = resolvedAnswers.flatMap((resolved) =>
-                resolved.responseIds.map((responseId) => ({
-                    userQuizAnswerId: resolved.answerId,
-                    responseId,
-                }))
-            );
-            if (optionRows.length > 0) {
-                await tx.userQuizAnswerOption.createMany({data: optionRows});
-            }
-        }
-
-        const maxScore = items.reduce(
-            (sum: number, item: any) => sum + getEffectivePoints(item, item.question),
-            0,
+        const scoreSummary = computeQuizScoreSummary(items, resolvedAnswers, resolvedByQuestionId);
+        const effectiveJobIds = await resolveEffectiveJobIds(tx, resolvedUserJob, userQuiz);
+        const updatedUserQuiz = await completeUserQuiz(
+            tx,
+            userQuiz,
+            completedAt,
+            effectiveJobIds,
+            scoreSummary,
         );
-        const maxTimeBonus = items.reduce(
-            (sum: number, item: any) => sum + getEffectiveTimeLimit(item, item.question),
-            0,
-        );
-        const maxScoreWithBonus = maxScore + maxTimeBonus + getMaxStreakBonus(items.length);
-
-        const totalScore = resolvedAnswers.reduce((sum, answer) => sum + answer.score, 0);
-        let bonusPoints = 0;
-        let streak = 0;
-        for (const item of items) {
-            const resolved = resolvedByQuestionId.get(item.questionId);
-            if (!resolved) {
-                continue;
-            }
-            if (resolved.isCorrect) {
-                streak += 1;
-                const timeLimit = getEffectiveTimeLimit(item, resolved.question);
-                const timeBonus = Math.max(0, timeLimit - resolved.timeToAnswer);
-                bonusPoints += timeBonus + getStreakBonus(streak);
-            } else {
-                streak = 0;
-            }
-        }
-        bonusPoints = Math.max(0, bonusPoints);
-
-        const percentage = maxScoreWithBonus > 0
-            ? ((totalScore + bonusPoints) / maxScoreWithBonus) * 100
-            : 0;
-
-        let effectiveJobIds: string[] = [];
-        if (resolvedUserJob.scope === UserJobScope.JOB_FAMILY) {
-            const snapshotIds = Array.isArray(userQuiz.jobsSnapshot)
-                ? userQuiz.jobsSnapshot.map((id: any) => String(id))
-                : [];
-            if (snapshotIds.length) {
-                effectiveJobIds = snapshotIds;
-            } else if (resolvedUserJob.selectedJobs?.length) {
-                effectiveJobIds = resolvedUserJob.selectedJobs.map((selection: any) => selection.jobId);
-            } else if (resolvedUserJob.jobFamilyId) {
-                const family = await tx.jobFamily.findUnique({
-                    where: {id: resolvedUserJob.jobFamilyId},
-                    select: {jobs: {select: {id: true}}},
-                });
-                effectiveJobIds = family?.jobs.map((job: any) => job.id) ?? [];
-            }
-        }
-
-        const userQuizUpdateData: any = {
-            totalScore,
-            maxScore,
-            bonusPoints,
-            maxScoreWithBonus,
-            percentage,
-            status: UserQuizStatus.COMPLETED,
-            completedAt: completedAt,
-            startedAt: userQuiz.startedAt ?? completedAt,
-        };
-        if (effectiveJobIds.length && (!Array.isArray(userQuiz.jobsSnapshot) || userQuiz.jobsSnapshot.length === 0)) {
-            userQuizUpdateData.jobsSnapshot = effectiveJobIds;
-        }
-
-        const updatedUserQuiz = await tx.userQuiz.update({
-            where: {id: userQuiz.id},
-            data: userQuizUpdateData,
-        });
 
         await applyDiamondsLedgerDelta(tx, {
             userId,
-            delta: totalScore + bonusPoints,
+            delta: scoreSummary.totalScore + scoreSummary.bonusPoints,
             reason: "QUIZ_COMPLETED",
             refType: "UserQuiz",
             refId: userQuiz.id,
             createdAt: completedAt,
         });
 
-        const competencyAgg = new Map<
-            string,
-            {
-                scorePoints: number;
-                maxPoints: number;
-                correctCount: number;
-                totalCount: number;
-                totalTime: number;
-                sumB: number;
-                itemCount: number;
-            }
-        >();
-
-        for (const resolved of resolvedAnswers) {
-            const agg = competencyAgg.get(resolved.competencyId) ?? {
-                scorePoints: 0,
-                maxPoints: 0,
-                correctCount: 0,
-                totalCount: 0,
-                totalTime: 0,
-                sumB: 0,
-                itemCount: 0,
-            };
-            agg.scorePoints += resolved.score;
-            agg.maxPoints += resolved.points;
-            agg.correctCount += resolved.isCorrect ? 1 : 0;
-            agg.totalCount += 1;
-            agg.totalTime += resolved.timeToAnswer;
-            agg.sumB += Number(resolved.question.irtB ?? 0);
-            agg.itemCount += 1;
-            competencyAgg.set(resolved.competencyId, agg);
-        }
-
-        const competencyIds = Array.from(competencyAgg.keys());
-        if (!competencyIds.length) {
-            throw buildServiceError("Aucune compétence trouvée pour ce quiz.", 400);
-        }
-
-        const existingUjcs = await tx.userJobCompetency.findMany({
-            where: {
-                userJobId: resolvedUserJob.id,
-                competencyId: {in: competencyIds},
-            },
+        const {
+            radarRows,
+            nextTier,
+            nextLeaguePoints,
+        } = await applyCompetencyAndLeagueUpdates(tx, {
+            quiz,
+            updatedUserQuiz,
+            resolvedUserJob,
+            effectiveJobIds,
+            items,
+            resolvedAnswers,
+            resolvedByQuestionId,
+            completedAt,
+            competencyFamilyIdsById,
         });
-        const existingUjcIds = new Set(existingUjcs.map((ujc: any) => ujc.competencyId));
-        const missingCompetencyIds = competencyIds.filter((id) => !existingUjcIds.has(id));
-
-        if (missingCompetencyIds.length) {
-            await tx.userJobCompetency.createMany({
-                data: missingCompetencyIds.map((competencyId) => ({
-                    userJobId: resolvedUserJob.id,
-                    competencyId,
-                })),
-                skipDuplicates: true,
-            });
-        }
-
-        const userJobCompetencies = missingCompetencyIds.length
-            ? await tx.userJobCompetency.findMany({
-                where: {
-                    userJobId: resolvedUserJob.id,
-                    competencyId: {in: competencyIds},
-                },
-            })
-            : existingUjcs;
-
-        const ujcByCompetencyId = new Map(
-            userJobCompetencies.map((ujc: any) => [ujc.competencyId, ujc])
-        );
-
-        const competencyState = new Map<
-            string,
-            {
-                ujc: any;
-                theta: number;
-                thetaVar: number;
-                thetaBefore: number | null;
-                thetaUpdatedAt: Date | null;
-                halfLifeDays: number;
-                halfLifeBefore: number;
-                halfLifeAfter: number;
-                lastPracticedAt: Date | null;
-                hlrUpdatedAt: Date | null;
-            }
-        >();
-
-        for (const ujc of userJobCompetencies) {
-            competencyState.set(ujc.competencyId, {
-                ujc,
-                theta: Number(ujc.theta ?? 0),
-                thetaVar: Number(ujc.thetaVar ?? 1),
-                thetaBefore: null,
-                thetaUpdatedAt: ujc.thetaUpdatedAt ?? null,
-                halfLifeDays: Number(ujc.halfLifeDays ?? 1),
-                halfLifeBefore: Number(ujc.halfLifeDays ?? 1),
-                halfLifeAfter: Number(ujc.halfLifeDays ?? 1),
-                lastPracticedAt: ujc.lastPracticedAt ?? null,
-                hlrUpdatedAt: ujc.hlrUpdatedAt ?? null,
-            });
-        }
-
-        for (const item of items) {
-            const resolved = resolvedByQuestionId.get(item.questionId);
-            if (!resolved) {
-                continue;
-            }
-            const state = competencyState.get(resolved.competencyId);
-            if (!state) {
-                continue;
-            }
-            if (state.thetaBefore === null) {
-                state.thetaBefore = state.theta;
-            }
-            const p = sigmoid(state.theta - Number(resolved.question.irtB ?? 0));
-            const y = resolved.isCorrect ? 1 : 0;
-            state.theta = state.theta + IRT_LEARNING_RATE * (y - p);
-            const info = p * (1 - p);
-            const currentVar = state.thetaVar > 0 ? state.thetaVar : 1;
-            state.thetaVar = 1 / (1 / currentVar + info);
-            state.thetaUpdatedAt = completedAt;
-        }
-
-        const bRefRows = await tx.quizQuestion.findMany({
-            where: {
-                competencyId: {in: competencyIds},
-                isBankActive: true,
-            },
-            select: {competencyId: true, irtB: true},
-        });
-        const bRefValues = new Map<string, number[]>();
-        for (const row of bRefRows) {
-            const list = bRefValues.get(row.competencyId) ?? [];
-            list.push(Number(row.irtB ?? 0));
-            bRefValues.set(row.competencyId, list);
-        }
-
-        const computeMedian = (values: number[]) => {
-            if (!values.length) return 0;
-            const sorted = [...values].sort((a, b) => a - b);
-            const mid = Math.floor(sorted.length / 2);
-            if (sorted.length % 2) {
-                return sorted[mid];
-            }
-            return (sorted[mid - 1] + sorted[mid]) / 2;
-        };
-
-        const relevantJobIds =
-            resolvedUserJob.scope === UserJobScope.JOB
-                ? resolvedUserJob.jobId
-                    ? [resolvedUserJob.jobId]
-                    : []
-                : effectiveJobIds.length
-                    ? effectiveJobIds
-                    : resolvedUserJob.selectedJobs?.map((selection: any) => selection.jobId) ?? [];
-
-        const relevantJobs = relevantJobIds.length
-            ? await tx.job.findMany({
-                where: {id: {in: relevantJobIds}},
-                select: {
-                    id: true,
-                    competenciesFamilies: {
-                        select: {id: true},
-                    },
-                    competencies: {
-                        select: {
-                            id: true,
-                            families: {
-                                select: {id: true},
-                            },
-                        },
-                    },
-                },
-            })
-            : [];
-
-        const relevantFamilyIds = new Set<string>();
-        const competencyIdsByFamily = new Map<string, Set<string>>();
-        for (const job of relevantJobs) {
-            for (const family of job.competenciesFamilies) {
-                relevantFamilyIds.add(family.id);
-                if (!competencyIdsByFamily.has(family.id)) {
-                    competencyIdsByFamily.set(family.id, new Set<string>());
-                }
-            }
-            for (const competency of job.competencies) {
-                for (const family of competency.families) {
-                    relevantFamilyIds.add(family.id);
-                    const familyCompetencies = competencyIdsByFamily.get(family.id) ?? new Set<string>();
-                    familyCompetencies.add(competency.id);
-                    competencyIdsByFamily.set(family.id, familyCompetencies);
-                }
-            }
-        }
-
-        const families = relevantFamilyIds.size
-            ? await tx.competenciesFamily.findMany({
-                where: {id: {in: Array.from(relevantFamilyIds)}},
-                select: {id: true, name: true, slug: true},
-                orderBy: {slug: 'asc'},
-            })
-            : [];
-        const familyIds = families.map((family: any) => family.id);
-
-        let targetValuesByFamily = new Map<
-            string,
-            {beginner: number; junior: number; mid: number; senior: number}
-        >();
-        if (resolvedUserJob.jobId) {
-            const jobKiviats = await tx.jobKiviat.findMany({
-                where: {
-                    jobId: resolvedUserJob.jobId,
-                    competenciesFamilyId: {in: familyIds},
-                    level: {
-                        in: [
-                            JobProgressionLevel.BEGINNER,
-                            JobProgressionLevel.JUNIOR,
-                            JobProgressionLevel.MIDLEVEL,
-                            JobProgressionLevel.SENIOR,
-                        ],
-                    },
-                },
-                select: {competenciesFamilyId: true, level: true, radarScore0to5: true},
-            });
-            for (const familyId of familyIds) {
-                const values = jobKiviats.filter((k: any) => k.competenciesFamilyId === familyId);
-                if (!values.length) {
-                    continue;
-                }
-                const getValue = (level: JobProgressionLevel) =>
-                    Number(values.find((k: any) => k.level === level)?.radarScore0to5 ?? 0);
-                targetValuesByFamily.set(familyId, {
-                    beginner: getValue(JobProgressionLevel.BEGINNER),
-                    junior: getValue(JobProgressionLevel.JUNIOR),
-                    mid: getValue(JobProgressionLevel.MIDLEVEL),
-                    senior: getValue(JobProgressionLevel.SENIOR),
-                });
-            }
-        } else if (resolvedUserJob.scope === UserJobScope.JOB_FAMILY && resolvedUserJob.selectedJobs?.length) {
-            const selectedJobIds = resolvedUserJob.selectedJobs.map((selection: any) => selection.jobId);
-            const jobKiviats = await tx.jobKiviat.findMany({
-                where: {
-                    jobId: {in: selectedJobIds},
-                    competenciesFamilyId: {in: familyIds},
-                    level: {
-                        in: [
-                            JobProgressionLevel.BEGINNER,
-                            JobProgressionLevel.JUNIOR,
-                            JobProgressionLevel.MIDLEVEL,
-                            JobProgressionLevel.SENIOR,
-                        ],
-                    },
-                },
-                select: {competenciesFamilyId: true, level: true, radarScore0to5: true},
-            });
-            for (const familyId of familyIds) {
-                const entries = jobKiviats.filter((k: any) => k.competenciesFamilyId === familyId);
-                if (!entries.length) {
-                    continue;
-                }
-                const avg = (level: JobProgressionLevel) => {
-                    const values = entries
-                        .filter((k: any) => k.level === level)
-                        .map((k: any) => Number(k.radarScore0to5));
-                    return values.length ? values.reduce((sum: number, v: number) => sum + v, 0) / values.length : 0;
-                };
-                targetValuesByFamily.set(familyId, {
-                    beginner: avg(JobProgressionLevel.BEGINNER),
-                    junior: avg(JobProgressionLevel.JUNIOR),
-                    mid: avg(JobProgressionLevel.MIDLEVEL),
-                    senior: avg(JobProgressionLevel.SENIOR),
-                });
-            }
-        }
-
-        const pendingHistoryCreates: any[] = [];
-        const ratingInputs = new Map<string, {ujcId: string; competencyId: string; masteryNow: number}>();
-
-        for (const [competencyId, state] of competencyState.entries()) {
-            const agg = competencyAgg.get(competencyId);
-            if (!agg) {
-                continue;
-            }
-
-            const pSession = agg.totalCount > 0 ? agg.correctCount / agg.totalCount : 0;
-            const lastPracticedAt = state.lastPracticedAt;
-            const lagSecondsSincePrev = lastPracticedAt
-                ? Math.max(0, Math.round((completedAt.getTime() - lastPracticedAt.getTime()) / 1000))
-                : null;
-
-            let nextHalfLife = state.halfLifeDays;
-            if (!lastPracticedAt) {
-                nextHalfLife = 1 + 2 * pSession;
-            } else if (pSession >= 0.8) {
-                nextHalfLife *= 1.25;
-            } else if (pSession >= 0.5) {
-                nextHalfLife *= 1.05;
-            } else {
-                nextHalfLife *= 0.7;
-            }
-
-            nextHalfLife = clamp(nextHalfLife, 0.25, 365);
-            state.halfLifeBefore = state.halfLifeDays;
-            state.halfLifeAfter = nextHalfLife;
-            state.halfLifeDays = nextHalfLife;
-            state.lastPracticedAt = completedAt;
-            state.hlrUpdatedAt = completedAt;
-
-            const bRef = computeMedian(bRefValues.get(competencyId) ?? []);
-            const pSkill = sigmoid(state.theta - bRef);
-            const masteryNow = pSkill;
-            const mastery30d = pSkill * Math.pow(2, -30 / nextHalfLife);
-
-            const newCurrentScore = Number(state.ujc.currentScore ?? 0) + agg.scorePoints;
-            const newMaxScore = Number(state.ujc.maxScore ?? 0) + agg.maxPoints;
-            const newPercentage = newMaxScore > 0 ? (newCurrentScore / newMaxScore) * 100 : 0;
-            const bestScore = Math.max(Number(state.ujc.bestScore ?? 0), agg.scorePoints);
-
-            await tx.userJobCompetency.update({
-                where: {id: state.ujc.id},
-                data: {
-                    currentScore: newCurrentScore,
-                    maxScore: newMaxScore,
-                    percentage: newPercentage,
-                    attemptsCount: Number(state.ujc.attemptsCount ?? 0) + 1,
-                    bestScore,
-                    lastQuizAt: completedAt,
-                    theta: state.theta,
-                    thetaVar: state.thetaVar,
-                    thetaUpdatedAt: state.thetaUpdatedAt ?? completedAt,
-                    halfLifeDays: state.halfLifeDays,
-                    lastPracticedAt: state.lastPracticedAt,
-                    hlrUpdatedAt: state.hlrUpdatedAt,
-                    masteryNow,
-                    mastery30d,
-                },
-            });
-
-            ratingInputs.set(competencyId, {
-                ujcId: state.ujc.id,
-                competencyId,
-                masteryNow,
-            });
-
-            const featuresSnapshot: Record<string, unknown> = {
-                k: agg.totalCount,
-                r: agg.correctCount,
-                p_session: pSession,
-                avgTime: agg.totalCount ? agg.totalTime / agg.totalCount : 0,
-                meanB: agg.itemCount ? agg.sumB / agg.itemCount : 0,
-                theta_before: state.thetaBefore ?? state.theta,
-                attempts_total: Number(state.ujc.attemptsCount ?? 0),
-                quizId: quiz.id,
-                scope: resolvedUserJob.scope,
-            };
-
-            if (resolvedUserJob.scope === UserJobScope.JOB_FAMILY) {
-                featuresSnapshot.effectiveJobIds = effectiveJobIds;
-            }
-
-            pendingHistoryCreates.push({
-                competencyId,
-                data: {
-                    userJobCompetencyId: state.ujc.id,
-                    userQuizId: updatedUserQuiz.id,
-                    score: agg.correctCount,
-                    maxScore: agg.totalCount,
-                    percentage: pSession,
-                    lagSecondsSincePrev,
-                    featuresSnapshot,
-                    thetaBefore: state.thetaBefore ?? state.theta,
-                    thetaAfter: state.theta,
-                    halfLifeBeforeDays: state.halfLifeBefore,
-                    halfLifeAfterDays: state.halfLifeAfter,
-                    createdAt: completedAt,
-                },
-            });
-        }
-
-        const allCompetencyIds = Array.from(
-            new Set(
-                families.flatMap((family: any) =>
-                    Array.from(competencyIdsByFamily.get(family.id) ?? []),
-                ),
-            ),
-        );
-        const allUjcs = await tx.userJobCompetency.findMany({
-            where: {
-                userJobId: resolvedUserJob.id,
-                competencyId: {in: allCompetencyIds},
-            },
-            select: {competencyId: true, mastery30d: true, masteryNow: true},
-        });
-        const masteryByAllCompetencyId = new Map<string, {mastery30d: number; masteryNow: number}>(
-            allUjcs.map((ujc: any) => [
-                ujc.competencyId,
-                {
-                    mastery30d: Number(ujc.mastery30d ?? 0),
-                    masteryNow: Number(ujc.masteryNow ?? ujc.mastery30d ?? 0),
-                },
-            ])
-        );
-
-        const daysSinceStart = resolvedUserJob.createdAt
-            ? (completedAt.getTime() - new Date(resolvedUserJob.createdAt).getTime()) / (1000 * 60 * 60 * 24)
-            : 0;
-        const masteryBlendWeight = clamp(1 - daysSinceStart / 30, 0, 1);
-
-        const radarRows = [];
-        for (const family of families) {
-            const competencyIdsForFamily = Array.from(competencyIdsByFamily.get(family.id) ?? []);
-            const continuous0to10 = competencyIdsForFamily.reduce(
-                (sum: number, compId: string) => {
-                    const mastery = masteryByAllCompetencyId.get(compId) ?? {mastery30d: 0, masteryNow: 0};
-                    const blended = masteryBlendWeight * mastery.masteryNow
-                        + (1 - masteryBlendWeight) * mastery.mastery30d;
-                    return sum + blended;
-                },
-                0,
-            );
-            const rawScore0to10 = clamp(continuous0to10, 0, 10);
-            const masteryAvg0to1 = competencyIdsForFamily.length
-                ? continuous0to10 / competencyIdsForFamily.length
-                : 0;
-            const radarScore0to5 = clamp(rawScore0to10 / 2, 0, 5);
-
-            const targets = targetValuesByFamily.get(family.id);
-            let level: JobProgressionLevel | null = null;
-            if (targets) {
-                level = radarScore0to5 <= targets.beginner
-                    ? JobProgressionLevel.BEGINNER
-                    : radarScore0to5 <= targets.junior
-                        ? JobProgressionLevel.JUNIOR
-                        : radarScore0to5 <= targets.mid
-                            ? JobProgressionLevel.MIDLEVEL
-                            : radarScore0to5 <= targets.senior
-                                ? JobProgressionLevel.SENIOR
-                                : JobProgressionLevel.SENIOR;
-            }
-
-            const userJobKiviat = await tx.userJobKiviat.upsert({
-                where: {
-                    userJobId_competenciesFamilyId: {
-                        userJobId: resolvedUserJob.id,
-                        competenciesFamilyId: family.id,
-                    },
-                },
-                update: {
-                    rawScore0to10,
-                    radarScore0to5,
-                    continuous0to10,
-                    masteryAvg0to1,
-                    level,
-                },
-                create: {
-                    userJobId: resolvedUserJob.id,
-                    competenciesFamilyId: family.id,
-                    rawScore0to10,
-                    radarScore0to5,
-                    continuous0to10,
-                    masteryAvg0to1,
-                    level,
-                },
-            });
-
-            await tx.userJobKiviatHistory.create({
-                data: {
-                    rawScore0to10,
-                    radarScore0to5,
-                    continuous0to10,
-                    masteryAvg0to1,
-                    level,
-                    createdAt: completedAt,
-                    userJobKiviat: {connect: {id: userJobKiviat.id}},
-                    userQuiz: {connect: {id: updatedUserQuiz.id}},
-                },
-            });
-
-            radarRows.push(userJobKiviat);
-        }
-
-        const totalRaw = radarRows.reduce((sum: number, row: any) => sum + Number(row.rawScore0to10 ?? 0), 0);
-        const nextTierThreshold = LEAGUE_TIER_THRESHOLDS.find(({max}) => totalRaw <= max);
-        if (!nextTierThreshold) {
-            throw new Error("LEAGUE_TIER_THRESHOLDS must define a terminal tier");
-        }
-        const nextTier = nextTierThreshold.tier;
-        const nextLeaguePoints = totalRaw;
-
-        const previousTier = resolvedUserJob.leagueTier;
-        const previousPoints = resolvedUserJob.leaguePoints ?? 0;
-        const tierChanged = previousTier !== nextTier;
-
-        const progressionLevel = mapLeagueTierToProgressionLevel(nextTier);
-        const ratingCompetencyIds = tierChanged ? [] : Array.from(ratingInputs.keys());
-        const ratingRows = await tx.userJobCompetency.findMany({
-            where: {
-                userJobId: resolvedUserJob.id,
-                ...(tierChanged ? {} : {competencyId: {in: ratingCompetencyIds}}),
-            },
-            select: {
-                id: true,
-                competencyId: true,
-                masteryNow: true,
-                competency: {select: {families: {select: {id: true}}}},
-            },
-        });
-
-        const ratingByCompetencyId = new Map<string, CompetencyRating>();
-        for (const row of ratingRows) {
-            const familyIdsFromQuiz = competencyFamilyIdsById.get(row.competencyId) ?? [];
-            const familyIdsFromDb = row.competency?.families?.map((family: any) => family.id) ?? [];
-            const familyIds = familyIdsFromQuiz.length ? familyIdsFromQuiz : familyIdsFromDb;
-
-            let bestTarget: number | null = null;
-            for (const familyId of familyIds) {
-                const target = getTargetForProgressionLevel(targetValuesByFamily.get(familyId), progressionLevel);
-                if (target === null) continue;
-                bestTarget = bestTarget === null ? target : Math.max(bestTarget, target);
-            }
-
-            const rating = computeCompetencyRating(Number(row.masteryNow ?? 0), bestTarget);
-            ratingByCompetencyId.set(row.competencyId, rating);
-
-            await tx.userJobCompetency.update({
-                where: {id: row.id},
-                data: {rating},
-            });
-        }
-
-        for (const entry of pendingHistoryCreates) {
-            const rating = ratingByCompetencyId.get(entry.competencyId) ?? CompetencyRating.MOYEN;
-            await tx.userJobCompetencyHistory.create({
-                data: {
-                    ...entry.data,
-                    rating,
-                },
-            });
-        }
-
-        const userJobUpdateData: any = {
-            leagueTier: nextTier,
-            leaguePoints: nextLeaguePoints,
-        };
-        if (tierChanged) {
-            userJobUpdateData.lastLeagueChange = completedAt;
-        }
-        await tx.userJob.update({
-            where: {id: resolvedUserJob.id},
-            data: userJobUpdateData,
-        });
-
-        if (tierChanged) {
-            await tx.userJobLeagueHistory.create({
-                data: {
-                    userJobId: resolvedUserJob.id,
-                    fromTier: previousTier,
-                    toTier: nextTier,
-                    deltaPoints: nextLeaguePoints - previousPoints,
-                    reason: "QUIZ_COMPLETED",
-                    createdAt: completedAt,
-                },
-            });
-        }
 
         await updateUserJobStats(resolvedUserJob.id, completedAt, tx);
 
@@ -3032,7 +3466,7 @@ export const saveQuizAnswersAndComplete = async (
                 score: updatedUserQuiz.percentage ?? 0,
                 completedAt: updatedUserQuiz.completedAt ?? undefined,
             },
-            timezone,
+            effectiveTimezone,
             userId,
         );
 
@@ -3274,11 +3708,10 @@ export async function getRankingForJob({jobId, from, to, lang,}: GetRankingForJo
         ? Prisma.sql`jf.name`
         : Prisma.sql`j.title`;
 
-    // fragments pour la période
     const fromFilter =
-        from ? Prisma.sql`AND uq."completedAt" >= ${from}::timestamp` : Prisma.empty;
+        from ? Prisma.sql`AND uq."completedAt" >= (${from}::timestamptz AT TIME ZONE 'UTC')` : Prisma.empty;
     const toFilter =
-        to ? Prisma.sql`AND uq."completedAt" < ${to}::timestamp` : Prisma.empty;
+        to ? Prisma.sql`AND uq."completedAt" < (${to}::timestamptz AT TIME ZONE 'UTC')` : Prisma.empty;
 
     // language=SQL format=false
     const rows = await prisma.$queryRaw<UserJobRankingRow[]>`
@@ -3433,9 +3866,9 @@ async function getRankingForJobLight({jobId, from, to, lang,}: GetRankingForJobP
         : Prisma.sql`j.title`;
 
     const fromFilter =
-        from ? Prisma.sql`AND uq."completedAt" >= ${from}::timestamp` : Prisma.empty;
+        from ? Prisma.sql`AND uq."completedAt" >= (${from}::timestamptz AT TIME ZONE 'UTC')` : Prisma.empty;
     const toFilter =
-        to ? Prisma.sql`AND uq."completedAt" < ${to}::timestamp` : Prisma.empty;
+        to ? Prisma.sql`AND uq."completedAt" < (${to}::timestamptz AT TIME ZONE 'UTC')` : Prisma.empty;
 
     // language=SQL format=false
     const rows = await prisma.$queryRaw<UserJobRankingRow[]>`
@@ -3582,17 +4015,15 @@ export async function getPreviewCompetencyProfile(
         console.log(`[previewCompetencyProfile] ${label} ${delta}ms`);
     };
 
-    const zone = normalizeTimezone(timezone);
     let effectiveFrom = from;
     let effectiveTo = to;
     if (!effectiveFrom && !effectiveTo) {
-        const start = DateTime.now().setZone(zone).startOf('day').toUTC();
-        const end = start.plus({days: 1});
-        effectiveFrom = start.toISO({suppressMilliseconds: false}) ?? undefined;
-        effectiveTo = end.toISO({suppressMilliseconds: false}) ?? undefined;
+        const window = buildUtcWindowForSharedPeriod('today');
+        effectiveFrom = window.from;
+        effectiveTo = window.to;
     }
 
-    const cacheKey = `previewCompetencyProfile:${userJobId}:${lang || 'en'}:${zone}:${effectiveFrom ?? 'null'}:${effectiveTo ?? 'null'}`;
+    const cacheKey = `previewCompetencyProfile:${userJobId}:${lang || 'en'}:${effectiveFrom ?? 'null'}:${effectiveTo ?? 'null'}`;
     const redis = getRedisClient();
     const cacheStart = markStart('cache_get');
     if (redis) {
@@ -3638,7 +4069,7 @@ export async function getPreviewCompetencyProfile(
     const objectiveStart = markStart('objective');
     const objectivePromise = getActiveUserJobQuestGroup(
         userJob.id,
-        timezone,
+        undefined,
         lang,
         {readOnly: true},
     ).then((activeGroup) => {

@@ -1,6 +1,6 @@
 import {NextFunction, Request, Response} from 'express';
 import {StreakType} from '@prisma/client';
-import type {LoginDto, RegisterDto, UpdateMeDto} from '../dtos/auth.dtos';
+import type {LoginDto, RefreshDto, RegisterDto, UpdateMeDto} from '../dtos/auth.dtos';
 import * as authService from '../services/auth.services';
 import {sendResponse} from "../utils/helpers";
 import {MURYA_ERROR} from "../constants/errorCodes";
@@ -342,10 +342,10 @@ export const updateLanguage = async (req: Request<any, any, UpdateLanguageDto>, 
 };
 
 // POST /auth/refresh
-export const refresh = async (req: Request, res: Response, next: NextFunction) => {
+export const refresh = async (req: Request<any, any, RefreshDto>, res: Response, next: NextFunction) => {
     try {
         await detectLanguage(req);
-        const {refresh_token} = req.body;
+        const {refresh_token, timezone} = req.body;
 
         if (!refresh_token) {
             return sendResponse(res, 400, {
@@ -353,7 +353,10 @@ export const refresh = async (req: Request, res: Response, next: NextFunction) =
             });
         }
 
-        const {access_token, refresh_token: rotated_refresh_token, user} = await authService.refresh(refresh_token);
+        const {access_token, refresh_token: rotated_refresh_token, user} = await authService.refresh(
+            refresh_token,
+            timezone,
+        );
 
         return sendResponse(
             res,

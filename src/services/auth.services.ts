@@ -163,7 +163,10 @@ export const retrieve = async (userId: string): Promise<User | null> => {
     return user;
 }
 
-export const refresh = async (refreshToken: string): Promise<{ access_token: string; user: User; refresh_token: string }> => {
+export const refresh = async (
+    refreshToken: string,
+    timezone?: string,
+): Promise<{ access_token: string; user: User; refresh_token: string }> => {
     const payload: any = jwt.verify(
         refreshToken,
         process.env.JWT_REFRESH_SECRET as string,
@@ -198,15 +201,21 @@ export const refresh = async (refreshToken: string): Promise<{ access_token: str
         },
     );
 
-    await prisma.user.update({
+    const effectiveTimezone = normalizeTimezone(timezone ?? user.timezone);
+
+    const updatedUser = await prisma.user.update({
         where: {id: user.id},
         data: {
             refreshToken: newRefreshToken,
             lastLogin: new Date(),
+            timezone: effectiveTimezone,
+        },
+        include: {
+            role: true,
         },
     });
 
-    return {access_token: newAccessToken, user, refresh_token: newRefreshToken};
+    return {access_token: newAccessToken, user: updatedUser, refresh_token: newRefreshToken};
 
 }
 

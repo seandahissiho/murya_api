@@ -15,7 +15,8 @@ import {DateTime} from 'luxon';
 import {prisma} from '../config/db';
 import {getTranslationsMap} from '../i18n/translate';
 import {applyDiamondsLedgerDelta} from '../utils/currencyLedger';
-import {DEFAULT_TIMEZONE, normalizeTimezone} from '../utils/timezone';
+import {normalizeTimezone} from '../utils/timezone';
+import {resolveUserJobOwnerTimezone, resolveUserTimezone} from './timezone.service';
 const WEEKLY_MAIN_CODE = 'WEEKLY_MAIN_5_DAILY_QUIZZES';
 const POSITIONING_QUEST_CODE = 'POSITIONING_COMPLETE_QUIZZES';
 
@@ -505,7 +506,7 @@ export const ensureQuestInstanceForUserJob = async (
         return null;
     }
 
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserJobOwnerTimezone(userJobId, timezone);
     const {periodStartAt, periodEndAt} = getQuestWindow(
         questDefinition.period,
         zone,
@@ -532,7 +533,7 @@ export const ensureQuestInstanceForUser = async (
         return null;
     }
 
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserTimezone(userId, timezone);
     const {periodStartAt, periodEndAt} = getQuestWindow(
         questDefinition.period,
         zone,
@@ -586,7 +587,7 @@ export const syncWeeklyMainQuest = async (
         return null;
     }
 
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserJobOwnerTimezone(userJobId, timezone);
     const {periodStartAt, periodEndAt} = getQuestWindow(
         QuestPeriod.WEEKLY,
         zone,
@@ -692,7 +693,6 @@ export const trackEvent = async (
         return;
     }
 
-    const zone = normalizeTimezone(timezone);
     const eventDate = resolveEventDate(payload);
     const hasOneShotUserJob = definitions.some((definition) =>
         definition.scope === QuestScope.USER_JOB && isOneShotQuest(toMetaObject(definition.meta)),
@@ -715,6 +715,9 @@ export const trackEvent = async (
             select: {createdAt: true},
         })
         : null;
+    const zone = resolvedUserId
+        ? await resolveUserTimezone(resolvedUserId, timezone)
+        : await resolveUserJobOwnerTimezone(userJobId, timezone);
 
     const touchedDefinitionIds: string[] = [];
 
@@ -1046,7 +1049,7 @@ export const listUserQuests = async (
         orderBy: {uiOrder: 'asc'},
     });
 
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserTimezone(userId, timezone);
     const now = new Date();
     const activeDefinitions = definitions.filter((definition) =>
         isQuestActiveForDate(toMetaObject(definition.meta), zone, now),
@@ -1325,7 +1328,7 @@ export const getMainUserJobObjective = async (
         orderBy: {uiOrder: 'asc'},
     });
 
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserTimezone(userId, timezone);
     const now = new Date();
     const activeDefinitions = definitions.filter((definition) =>
         isQuestActiveForDate(toMetaObject(definition.meta), zone, now),
@@ -1470,7 +1473,7 @@ export const getActiveUserJobQuestGroup = async (
         throw new Error('Utilisateur introuvable.');
     }
 
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserJobOwnerTimezone(userJobId, timezone);
     const now = new Date();
 
     const questGroups = await prisma.questGroup.findMany({
@@ -1665,7 +1668,7 @@ export const listUserQuestLineage = async (
         orderBy: {uiOrder: 'asc'},
     });
 
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserTimezone(userId, timezone);
     const now = new Date();
     const activeDefinitions = definitions.filter((definition) =>
         isQuestActiveForDate(toMetaObject(definition.meta), zone, now),
@@ -1844,7 +1847,7 @@ export const claimUserJobQuest = async (
     userJobQuestId: string,
     timezone?: string,
 ) => {
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserTimezone(userId, timezone);
     return prisma.$transaction(async (tx) => {
         const quest = await tx.userJobQuest.findUnique({
             where: {id: userJobQuestId},
@@ -1931,7 +1934,7 @@ export const claimUserQuest = async (
     userQuestId: string,
     timezone?: string,
 ) => {
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserTimezone(userId, timezone);
     return prisma.$transaction(async (tx) => {
         const quest = await tx.userQuest.findUnique({
             where: {id: userQuestId},
@@ -2006,7 +2009,7 @@ export const claimUserQuest = async (
 };
 
 export const updateLoginStreak = async (userId: string, timezone?: string) => {
-    const zone = normalizeTimezone(timezone);
+    const zone = await resolveUserTimezone(userId, timezone);
     const today = DateTime.now().setZone(zone);
     const todayKey = today.toISODate() ?? '';
     const yesterdayKey = today.minus({days: 1}).toISODate() ?? '';

@@ -8,9 +8,26 @@ import {sendHandledError} from "../utils/serviceError";
 import {buildAnalyticsActorContextFromRequest} from "../analytics/context";
 import {captureServerEvent} from "../analytics/service";
 import {ServerEventName} from "../analytics/events";
+import {buildUtcWindowForSharedPeriod, DEFAULT_SHARED_TIMEZONE, isSharedPeriod} from "../utils/timezone";
 
 const UTC_DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const LOCAL_DATETIME_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?$/;
+
+const normalizeDateTimeQueryParam = (value?: string): string | undefined | null => {
+    if (value === undefined) {
+        return undefined;
+    }
+
+    if (UTC_DATETIME_REGEX.test(value)) {
+        return value;
+    }
+
+    if (LOCAL_DATETIME_REGEX.test(value)) {
+        return `${value}Z`;
+    }
+
+    return null;
+};
 
 export const retrieveCurrentUserJob = async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -151,31 +168,43 @@ export const getJobLeaderboard = async (req: Request, res: Response, next: NextF
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
 
-        // Période optionnelle via query params
-        // Période optionnelle via query params (toujours des strings ou string[])
-        const fromParam = typeof req.query.from === 'string' ? req.query.from : undefined;
-        const toParam = typeof req.query.to === 'string' ? req.query.to : undefined;
+        const rawFromParam = typeof req.query.from === 'string' ? req.query.from : undefined;
+        const rawToParam = typeof req.query.to === 'string' ? req.query.to : undefined;
+        const period = typeof req.query.period === 'string' && isSharedPeriod(req.query.period)
+            ? req.query.period
+            : undefined;
 
-        if (fromParam && !LOCAL_DATETIME_REGEX.test(fromParam)) {
+        const normalizedFrom = normalizeDateTimeQueryParam(rawFromParam);
+        const normalizedTo = normalizeDateTimeQueryParam(rawToParam);
+
+        if (normalizedFrom === null) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
 
-        if (toParam && !LOCAL_DATETIME_REGEX.test(toParam)) {
+        if (normalizedTo === null) {
             return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
         }
+
+        const periodWindow = !normalizedFrom && !normalizedTo && period
+            ? buildUtcWindowForSharedPeriod(period)
+            : null;
+        const effectiveFrom = periodWindow?.from ?? normalizedFrom;
+        const effectiveTo = periodWindow?.to ?? normalizedTo;
 
         const ranking = await jobService.getRankingForJob({
             jobId,
-            from: fromParam,
-            to: toParam,
+            from: effectiveFrom,
+            to: effectiveTo,
             lang: await detectLanguage(req),
         });
 
         return sendResponse(res, 200, {
             data: {
                 jobId,
-                from: fromParam ?? null,
-                to: toParam ?? null,
+                from: effectiveFrom ?? null,
+                to: effectiveTo ?? null,
+                period: period ?? null,
+                timezone: periodWindow?.timezone ?? (period ? DEFAULT_SHARED_TIMEZONE : null),
                 count: ranking.length,
                 results: ranking,
             }
@@ -417,9 +446,12 @@ export const getUserJobCompetencyProfileHandler = async (req: Request, res: Resp
 export const previewCompetencyProfile = async (req: Request, res: Response, next: NextFunction) => {
     const userId = (req as any).user?.userId;
     const userJobId = getSingleParam(req.params.userJobId);
-    const fromParam = typeof req.query.from === 'string' ? req.query.from : undefined;
-    const toParam = typeof req.query.to === 'string' ? req.query.to : undefined;
+    const rawFromParam = typeof req.query.from === 'string' ? req.query.from : undefined;
+    const rawToParam = typeof req.query.to === 'string' ? req.query.to : undefined;
     const timezone = typeof req.query.timezone === 'string' ? req.query.timezone : undefined;
+    const period = typeof req.query.period === 'string' && isSharedPeriod(req.query.period)
+        ? req.query.period
+        : undefined;
 
     try {
         if (!userJobId) {
@@ -428,19 +460,26 @@ export const previewCompetencyProfile = async (req: Request, res: Response, next
         if (!userId) {
             return sendResponse(res, 401, {code: MURYA_ERROR.AUTH_REQUIRED});
         }
-          if (fromParam && !UTC_DATETIME_REGEX.test(fromParam)) {
-              return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
-          }
-          if (toParam && !UTC_DATETIME_REGEX.test(toParam)) {
-              return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
-          }
+
+        const normalizedFrom = normalizeDateTimeQueryParam(rawFromParam);
+        const normalizedTo = normalizeDateTimeQueryParam(rawToParam);
+        if (normalizedFrom === null) {
+            return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
+        }
+        if (normalizedTo === null) {
+            return sendResponse(res, 400, {code: MURYA_ERROR.INVALID_REQUEST});
+        }
+
+        const periodWindow = !normalizedFrom && !normalizedTo && period
+            ? buildUtcWindowForSharedPeriod(period)
+            : null;
 
         const profile = await jobService.getPreviewCompetencyProfile(
             userId,
             userJobId,
             {
-                from: fromParam,
-                to: toParam,
+                from: periodWindow?.from ?? normalizedFrom,
+                to: periodWindow?.to ?? normalizedTo,
                 timezone,
                 lang: await detectLanguage(req),
             },

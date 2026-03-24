@@ -26,3 +26,8 @@ export interface UpdateMeDto {
     preferredLangCode?: string | null;
     timezone?: string | null;
 }
+
+export interface RefreshDto {
+    refresh_token?: string;
+    timezone?: string;
+}

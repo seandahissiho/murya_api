@@ -67,4 +67,5 @@ export const validateUpdateMe = [
 
 export const validateRefresh = [
     body("refresh_token").notEmpty().withMessage("Le token de rafraîchissement est requis"),
+    body("timezone").optional({nullable: true}).isString().withMessage("Timezone must be a string"),
 ];

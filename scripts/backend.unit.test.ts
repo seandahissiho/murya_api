@@ -5,6 +5,7 @@ import test from "node:test";
 import type {NextFunction, Request, Response} from "express";
 import {
     CurrencyType,
+    LeagueTier,
     permissions_action,
     permissions_entity,
     RewardFulfillmentMode,
@@ -81,6 +82,10 @@ const restoreAll = (restores: RestoreFn[]) => {
     for (const restore of restores.reverse()) {
         restore();
     }
+};
+
+const assertClose = (actual: number, expected: number, epsilon = 1e-9) => {
+    assert.ok(Math.abs(actual - expected) <= epsilon, `expected ${actual} to be within ${epsilon} of ${expected}`);
 };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1944,4 +1949,72 @@ test("createJobWithCompetencies rejects payloads with fewer than 10 unique compe
     } finally {
         restoreAll(restores);
     }
+});
+
+test("user job scoring internals keep family kiviats bounded to documented ranges", () => {
+    const competencyIds = Array.from({length: 15}, (_, index) => `comp-${index + 1}`);
+    const masteryByAllCompetencyId = new Map(
+        competencyIds.map((competencyId) => [
+            competencyId,
+            {masteryNow: 0.8, mastery30d: 0.8},
+        ]),
+    );
+
+    const result = userJobsService.__userJobsInternals.computeFamilyKiviatScores(
+        competencyIds,
+        masteryByAllCompetencyId,
+        1,
+    );
+
+    assertClose(result.masteryAvg0to1, 0.8);
+    assertClose(result.continuous0to10, 8);
+    assertClose(result.rawScore0to10, 8);
+    assertClose(result.radarScore0to5, 4);
+});
+
+test("user job scoring internals scale league tiers with the attainable family total", () => {
+    const result = userJobsService.__userJobsInternals.resolveLeagueFromRadarRows([
+        {rawScore0to10: 10},
+        {rawScore0to10: 10},
+        {rawScore0to10: 10},
+        {rawScore0to10: 10},
+        {rawScore0to10: 10},
+    ]);
+
+    assert.equal(result.nextTier, LeagueTier.CHALLENGER);
+    assert.equal(result.nextLeaguePoints, 50);
+});
+
+test("user job scoring internals normalize time bonus to question points", () => {
+    const fullSpeedBonus = userJobsService.__userJobsInternals.getTimeBonusPoints(30, 0, 10);
+    const halfSpeedBonus = userJobsService.__userJobsInternals.getTimeBonusPoints(30, 15, 10);
+    const lateBonus = userJobsService.__userJobsInternals.getTimeBonusPoints(30, 45, 10);
+
+    assert.equal(fullSpeedBonus, 10);
+    assert.equal(halfSpeedBonus, 5);
+    assert.equal(lateBonus, 0);
+});
+
+test("user job scoring internals adapt IRT and HLR updates using uncertainty and elapsed time", () => {
+    const maxLearningRate = userJobsService.__userJobsInternals.getAdaptiveIrtLearningRate(1);
+    const reducedLearningRate = userJobsService.__userJobsInternals.getAdaptiveIrtLearningRate(0.04);
+    const shortLagHalfLife = userJobsService.__userJobsInternals.computeNextHalfLifeDays(2, 1, 60 * 60);
+    const longLagHalfLife = userJobsService.__userJobsInternals.computeNextHalfLifeDays(2, 1, 5 * 24 * 60 * 60);
+    const failedRecallHalfLife = userJobsService.__userJobsInternals.computeNextHalfLifeDays(2, 0, 60 * 60);
+
+    assertClose(maxLearningRate, 0.1);
+    assertClose(reducedLearningRate, 0.02);
+    assert.ok(longLagHalfLife > shortLagHalfLife);
+    assert.ok(failedRecallHalfLife < 2);
+});
+
+test("user job scoring internals distinguish promotions from demotions in league history", () => {
+    assert.equal(
+        userJobsService.__userJobsInternals.getLeagueHistoryReason(LeagueTier.SILVER, LeagueTier.GOLD),
+        "PROMOTED",
+    );
+    assert.equal(
+        userJobsService.__userJobsInternals.getLeagueHistoryReason(LeagueTier.GOLD, LeagueTier.SILVER),
+        "DEMOTED",
+    );
 });
