@@ -2141,6 +2141,7 @@ export const generatePostQuizArticle = async (
             type: "article",
             userJobId,
             userId,
+            lang,
         });
 
         if (enqueued) {

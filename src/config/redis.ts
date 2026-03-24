@@ -11,6 +11,7 @@ type BaseMciJob = {
     userId: string;
     userJobId?: string;
     jobId?: string;
+    lang?: string;
     payload?: Record<string, unknown>;
 };
 

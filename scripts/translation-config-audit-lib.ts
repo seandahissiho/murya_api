@@ -38,7 +38,40 @@ export type TranslationConfigAuditReport = {
     configErrors: TranslationConfigError[];
 };
 
-const MODELS_DIR = path.resolve(__dirname, "..", "prisma", "models");
+const isDirectory = (directoryPath: string): boolean => {
+    try {
+        return fs.statSync(directoryPath).isDirectory();
+    } catch {
+        return false;
+    }
+};
+
+export const resolveModelsDir = (
+    baseDir: string = __dirname,
+    cwd: string = process.cwd(),
+): string => {
+    const candidates = [
+        path.resolve(baseDir, "..", "prisma", "models"),
+        path.resolve(baseDir, "..", "..", "prisma", "models"),
+        path.resolve(cwd, "prisma", "models"),
+    ];
+    const seen = new Set<string>();
+
+    for (const candidate of candidates) {
+        if (seen.has(candidate)) {
+            continue;
+        }
+        seen.add(candidate);
+
+        if (isDirectory(candidate)) {
+            return candidate;
+        }
+    }
+
+    throw new Error(
+        `Unable to locate prisma/models. Checked: ${[...seen].join(", ")}`,
+    );
+};
 
 const parseModelFile = (filePath: string): ParsedModel | null => {
     const content = fs.readFileSync(filePath, "utf8");
@@ -89,13 +122,14 @@ const parseModelFile = (filePath: string): ParsedModel | null => {
 };
 
 const loadModels = (): Map<string, ParsedModel> => {
-    const files = fs.readdirSync(MODELS_DIR)
+    const modelsDir = resolveModelsDir();
+    const files = fs.readdirSync(modelsDir)
         .filter((file) => file.endsWith(".prisma"))
         .sort();
 
     const models = new Map<string, ParsedModel>();
     for (const file of files) {
-        const parsed = parseModelFile(path.join(MODELS_DIR, file));
+        const parsed = parseModelFile(path.join(modelsDir, file));
         if (!parsed) {
             continue;
         }

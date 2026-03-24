@@ -12,7 +12,7 @@ export const handleArticleGeneration = async (job: MciJob): Promise<MciHandlerEv
         throw new Error("MCI article job requires userJobId");
     }
 
-    const resource = await generateMarkdownArticleForLastQuiz(job.userJobId, job.userId, undefined, {
+    const resource = await generateMarkdownArticleForLastQuiz(job.userJobId, job.userId, job.lang, {
         notify: false,
     });
 
