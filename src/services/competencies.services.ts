@@ -1,5 +1,5 @@
 import {SearchOptions} from "./jobs.services";
-import {resolveFields} from "../i18n/translate";
+import {getTranslationsMap, resolveFields} from "../i18n/translate";
 import {prisma} from "../config/db";
 
 export const searchCompetencies = async (
@@ -54,14 +54,19 @@ export const getCompetenciesFamiliesAndSubFamilies = async (lang: string = 'en')
             }
         },
         select: {
+            id: true,
             name: true,
             slug: true,
+            description: true,
             subFamilies: {
                 select: {
+                    id: true,
                     name: true,
                     slug: true,
+                    description: true,
                     competencies: {
                         select: {
+                            id: true,
                             name: true,
                             slug: true,
                             description: true,
@@ -75,32 +80,57 @@ export const getCompetenciesFamiliesAndSubFamilies = async (lang: string = 'en')
         orderBy: {name: 'asc'},
     });
 
-    const localizedFamilies = await Promise.all(
-        families.map(async (family: any) => {
-            const localizedFamily = await resolveFields({
+    const familyIds = families.map((family: any) => family.id);
+    const subFamilies = families.flatMap((family: any) => family.subFamilies);
+    const subFamilyIds = subFamilies.map((subFamily: any) => subFamily.id);
+    const competencies = subFamilies.flatMap((subFamily: any) => subFamily.competencies);
+    const competencyIds = competencies.map((competency: any) => competency.id);
+
+    const [familyTranslations, subFamilyTranslations, competencyTranslations] = await Promise.all([
+        familyIds.length
+            ? getTranslationsMap({
                 entity: 'CompetenciesFamily',
-                entityId: family.id,
+                entityIds: familyIds,
                 fields: ['name', 'description'],
                 lang,
-                base: family,
-            });
+            })
+            : new Map<string, string>(),
+        subFamilyIds.length
+            ? getTranslationsMap({
+                entity: 'CompetenciesSubFamily',
+                entityIds: subFamilyIds,
+                fields: ['name', 'description'],
+                lang,
+            })
+            : new Map<string, string>(),
+        competencyIds.length
+            ? getTranslationsMap({
+                entity: 'Competency',
+                entityIds: competencyIds,
+                fields: ['name', 'description'],
+                lang,
+            })
+            : new Map<string, string>(),
+    ]);
 
-            localizedFamily.subFamilies = await Promise.all(
-                family.subFamilies.map(async (subFamily: any) => {
-                    const localizedSubFamily = await resolveFields({
-                        entity: 'CompetenciesSubFamily',
-                        entityId: subFamily.id,
-                        fields: ['name', 'description'],
-                        lang,
-                        base: subFamily,
-                    });
-                    return localizedSubFamily;
-                }),
-            );
-
-            return localizedFamily;
-        }),
-    );
+    const localizedFamilies = families.map((family: any) => ({
+        id: family.id,
+        name: familyTranslations.get(`${family.id}::name`) ?? family.name,
+        slug: family.slug,
+        description: familyTranslations.get(`${family.id}::description`) ?? family.description,
+        subFamilies: family.subFamilies.map((subFamily: any) => ({
+            id: subFamily.id,
+            name: subFamilyTranslations.get(`${subFamily.id}::name`) ?? subFamily.name,
+            slug: subFamily.slug,
+            description: subFamilyTranslations.get(`${subFamily.id}::description`) ?? subFamily.description,
+            competencies: subFamily.competencies.map((competency: any) => ({
+                id: competency.id,
+                name: competencyTranslations.get(`${competency.id}::name`) ?? competency.name,
+                slug: competency.slug,
+                description: competencyTranslations.get(`${competency.id}::description`) ?? competency.description,
+            })),
+        })),
+    }));
 
     return localizedFamilies;
 };

@@ -15,6 +15,13 @@ const moduleConfig: EntityConfig = {
     fields: ["name"],
 };
 
+const familyConfig: EntityConfig = {
+    entity: "CompetenciesFamily",
+    model: "competenciesFamily",
+    idField: "id",
+    fields: ["name"],
+};
+
 const createTask = (key: string): TranslationTask => ({
     key,
     entity: "Module",
@@ -100,6 +107,21 @@ test("planTranslationTasks default mode only translates missing or blank rows", 
     assert.equal(result.stats.missingTasks, 0);
 });
 
+test("planTranslationTasks attaches explicit override values to missing short labels", () => {
+    const result = planTranslationTasks({
+        config: familyConfig,
+        rows: [{ id: "family-1", name: "Gestion" }],
+        targetLangs: ["en"],
+        existingRows: [],
+        mode: "missing",
+    });
+
+    assert.equal(result.tasks.length, 1);
+    assert.equal(result.tasks[0].reason, "missing");
+    assert.equal(result.tasks[0].overrideValue, "Management");
+    assert.equal(result.tasks[0].persistMode, "create");
+});
+
 test("planTranslationTasks repair mode re-translates obvious wrong-language rows", () => {
     const result = planTranslationTasks({
         config: moduleConfig,
@@ -123,6 +145,29 @@ test("planTranslationTasks repair mode re-translates obvious wrong-language rows
     assert.equal(result.tasks[0].detectedLangCode, "fra");
     assert.equal(result.tasks[0].closesCoverageGap, false);
     assert.equal(result.stats.repairTasks, 1);
+});
+
+test("planTranslationTasks repair mode prefers explicit overrides for short labels", () => {
+    const result = planTranslationTasks({
+        config: familyConfig,
+        rows: [{ id: "family-1", name: "Conception" }],
+        targetLangs: ["en"],
+        existingRows: [
+            {
+                entityId: "family-1",
+                field: "name",
+                langCode: "en",
+                value: "Conception",
+            },
+        ],
+        mode: "repair",
+    });
+
+    assert.equal(result.tasks.length, 1);
+    assert.equal(result.tasks[0].reason, "repair-override");
+    assert.equal(result.tasks[0].overrideValue, "Design");
+    assert.equal(result.tasks[0].persistMode, "upsert");
+    assert.equal(result.stats.overrideTasks, 1);
 });
 
 test("assessExistingTranslationForRepair skips short texts without calling detection", () => {

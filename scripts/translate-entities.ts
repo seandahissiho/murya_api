@@ -211,6 +211,12 @@ async function translateBatch(tasks: TranslationTask[], targetLang: string): Pro
     const pending: TranslationTask[] = [];
 
     for (const task of tasks) {
+        if (task.overrideValue !== undefined) {
+            result.set(task.key, task.overrideValue);
+            translateCache.set(cacheKeyForTask(task), task.overrideValue);
+            continue;
+        }
+
         const cached = translateCache.get(cacheKeyForTask(task));
         if (cached !== undefined) {
             result.set(task.key, cached);
@@ -355,10 +361,14 @@ async function processEntity(
 
         const coverageGapCount = planningStats.missingTasks + planningStats.blankExistingTasks;
         const repairCount = planningStats.repairTasks;
+        const overrideCount = planningStats.overrideTasks;
         const batchSummary = [
             `${newRows.length} translations prepared`,
             `${coverageGapCount} coverage gap${coverageGapCount === 1 ? "" : "s"}`,
         ];
+        if (overrideCount > 0) {
+            batchSummary.push(`${overrideCount} override${overrideCount === 1 ? "" : "s"}`);
+        }
         if (repairCount > 0) {
             batchSummary.push(`${repairCount} repair${repairCount === 1 ? "" : "s"}`);
         }

@@ -1,4 +1,5 @@
 import type { EntityConfig } from "./i18n-translation-config";
+import { resolveTranslationOverride } from "./i18n-translation-overrides";
 
 export type ExistingTranslationRecord = {
     entityId: string;
@@ -13,6 +14,7 @@ export type TranslationTaskReason =
     | "missing"
     | "blank-existing"
     | "repair-language-mismatch"
+    | "repair-override"
     | "force";
 
 export type TranslationTask = {
@@ -26,6 +28,7 @@ export type TranslationTask = {
     reason: TranslationTaskReason;
     closesCoverageGap: boolean;
     detectedLangCode?: string;
+    overrideValue?: string;
 };
 
 export type RepairAssessment =
@@ -47,6 +50,7 @@ export type PlanTranslationTasksResult = {
         missingTasks: number;
         blankExistingTasks: number;
         repairTasks: number;
+        overrideTasks: number;
         forceTasks: number;
         repairSkippedTooShort: number;
         repairSkippedUndetermined: number;
@@ -214,6 +218,7 @@ export const planTranslationTasks = ({
         missingTasks: 0,
         blankExistingTasks: 0,
         repairTasks: 0,
+        overrideTasks: 0,
         forceTasks: 0,
         repairSkippedTooShort: 0,
         repairSkippedUndetermined: 0,
@@ -233,6 +238,12 @@ export const planTranslationTasks = ({
                 const key = composeTranslationKey(entityId, field, langCode);
                 const existing = existingByKey.get(key);
                 const hasUsableExistingValue = existing ? isUsableTranslationValue(existing.value) : false;
+                const override = resolveTranslationOverride({
+                    entity: config.entity,
+                    field,
+                    langCode,
+                    sourceText,
+                });
 
                 if (mode === "force") {
                     tasks.push({
@@ -245,6 +256,7 @@ export const planTranslationTasks = ({
                         persistMode: "upsert",
                         reason: "force",
                         closesCoverageGap: !hasUsableExistingValue,
+                        ...(override ? { overrideValue: override.value } : {}),
                     });
                     stats.forceTasks += 1;
                     continue;
@@ -261,6 +273,7 @@ export const planTranslationTasks = ({
                         persistMode: "create",
                         reason: "missing",
                         closesCoverageGap: true,
+                        ...(override ? { overrideValue: override.value } : {}),
                     });
                     stats.missingTasks += 1;
                     continue;
@@ -277,12 +290,30 @@ export const planTranslationTasks = ({
                         persistMode: "upsert",
                         reason: "blank-existing",
                         closesCoverageGap: true,
+                        ...(override ? { overrideValue: override.value } : {}),
                     });
                     stats.blankExistingTasks += 1;
                     continue;
                 }
 
                 if (mode !== "repair") {
+                    continue;
+                }
+
+                if (override && cleanText(existing.value) !== override.value) {
+                    tasks.push({
+                        key,
+                        entity: config.entity,
+                        entityId,
+                        field,
+                        langCode,
+                        text: sourceText,
+                        persistMode: "upsert",
+                        reason: "repair-override",
+                        closesCoverageGap: false,
+                        overrideValue: override.value,
+                    });
+                    stats.overrideTasks += 1;
                     continue;
                 }
 

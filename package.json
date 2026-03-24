@@ -10,7 +10,7 @@
     "lint": "eslint \"src/**/*.ts\"",
     "format": "prettier --write \"src/**/*.ts\"",
     "test:db:prepare": "NODE_ENV=test ts-node --files scripts/prepare-test-db.ts",
-    "test:unit": "NODE_ENV=test ts-node --files scripts/backend.unit.test.ts && NODE_ENV=test ts-node --files scripts/positioningQuizzes.unit.test.ts && NODE_ENV=test ts-node --files scripts/dailyQuizAgent.unit.test.ts && NODE_ENV=test ts-node --files scripts/previewCompetencyProfile.test.ts && NODE_ENV=test ts-node --files scripts/translate-entities.unit.test.ts",
+    "test:unit": "NODE_ENV=test ts-node --files scripts/backend.unit.test.ts && NODE_ENV=test ts-node --files scripts/positioningQuizzes.unit.test.ts && NODE_ENV=test ts-node --files scripts/dailyQuizAgent.unit.test.ts && NODE_ENV=test ts-node --files scripts/previewCompetencyProfile.test.ts && NODE_ENV=test ts-node --files scripts/translate-entities.unit.test.ts && NODE_ENV=test ts-node --files scripts/competencies.unit.test.ts",
     "test:integration:http": "NODE_ENV=test ts-node --files scripts/backend.integration.test.ts",
     "test:integration:endpoints": "NODE_ENV=test ts-node --files scripts/integration/auth.endpoint.test.ts && NODE_ENV=test ts-node --files scripts/integration/userJobs.track.endpoint.test.ts && NODE_ENV=test ts-node --files scripts/integration/userJobs.quiz-realtime.endpoint.test.ts",
     "test:integration:on-demand-e2e": "NODE_ENV=test ts-node --files scripts/integration/resourceGeneration.on-demand.e2e.test.ts",
