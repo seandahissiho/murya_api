@@ -33,12 +33,12 @@ import {
     type DailyQuizGenerationContext,
 } from "./quiz_gen/daily-quiz-generation-context";
 import type {QuizOutput} from "../mci/schemas/quiz.schema";
+import {POSITIONING_QUIZ_COUNT} from "../constants/quiz";
 
 const IRT_LEARNING_RATE = 0.1;
 const PREVIEW_COMPETENCY_CACHE_TTL_SECONDS = 30;
 const PREVIEW_COMPETENCY_CACHE_TIMEOUT_MS = 200;
 const COMPETENCY_PROFILE_HISTORY_RETURN_LIMIT = 20;
-const POSITIONING_QUIZ_COUNT = 5;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const LEAGUE_TIER_THRESHOLDS: Array<{max: number; tier: LeagueTier}> = [
     {max: 10, tier: LeagueTier.IRON},
@@ -50,6 +50,7 @@ const LEAGUE_TIER_THRESHOLDS: Array<{max: number; tier: LeagueTier}> = [
     {max: 70, tier: LeagueTier.DIAMOND},
     {max: 80, tier: LeagueTier.MASTER},
     {max: 90, tier: LeagueTier.GRANDMASTER},
+    {max: Number.POSITIVE_INFINITY, tier: LeagueTier.CHALLENGER},
 ];
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
@@ -820,13 +821,14 @@ export async function updateUserJobFamilySelection(userId: string, userJobId: st
             },
             select: {jobId: true},
         });
-        const existingIds = new Set(existingSelections.map((selection) => selection.jobId));
+        const existingJobIds = existingSelections.map((selection) => selection.jobId);
+        const existingIds = new Set(existingJobIds);
         const selectionsToCreate = familyJobIds
             .filter((jobId) => !existingIds.has(jobId))
             .map((jobId) => ({
                 userJobId,
                 jobId,
-                isSelected: uniqueSelectedIds.includes(jobId),
+                isSelected: false,
             }));
 
         if (selectionsToCreate.length) {
@@ -836,10 +838,12 @@ export async function updateUserJobFamilySelection(userId: string, userJobId: st
             });
         }
 
-        await tx.userJobSelectedJob.updateMany({
-            where: {userJobId, jobId: {in: familyJobIds}},
-            data: {isSelected: false},
-        });
+        if (existingJobIds.length) {
+            await tx.userJobSelectedJob.updateMany({
+                where: {userJobId, jobId: {in: existingJobIds}},
+                data: {isSelected: false},
+            });
+        }
 
         await tx.userJobSelectedJob.updateMany({
             where: {userJobId, jobId: {in: uniqueSelectedIds}},
@@ -849,7 +853,23 @@ export async function updateUserJobFamilySelection(userId: string, userJobId: st
 
     return prisma.userJobSelectedJob.findMany({
         where: {userJobId},
-        include: {job: true},
+        orderBy: [
+            {jobId: 'asc'},
+        ],
+        select: {
+            id: true,
+            userJobId: true,
+            jobId: true,
+            isSelected: true,
+            job: {
+                select: {
+                    id: true,
+                    slug: true,
+                    title: true,
+                    description: true,
+                },
+            },
+        },
     });
 }
 
@@ -2906,7 +2926,11 @@ export const saveQuizAnswersAndComplete = async (
         }
 
         const totalRaw = radarRows.reduce((sum: number, row: any) => sum + Number(row.rawScore0to10 ?? 0), 0);
-        const nextTier = LEAGUE_TIER_THRESHOLDS.find(({max}) => totalRaw <= max)?.tier ?? LeagueTier.CHALLENGER;
+        const nextTierThreshold = LEAGUE_TIER_THRESHOLDS.find(({max}) => totalRaw <= max);
+        if (!nextTierThreshold) {
+            throw new Error("LEAGUE_TIER_THRESHOLDS must define a terminal tier");
+        }
+        const nextTier = nextTierThreshold.tier;
         const nextLeaguePoints = totalRaw;
 
         const previousTier = resolvedUserJob.leagueTier;

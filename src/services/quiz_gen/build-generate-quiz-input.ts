@@ -16,6 +16,7 @@ import {
     FamilyPerformanceSummary,
     LlmJobCompetency,
 } from "./types";
+import {RECENT_COMPLETED_QUIZ_HISTORY_LIMIT} from "../../constants/quiz";
 
 // Helpers pour les niveaux → nombre et inverse
 const levelToWeight: Record<Level, number> = {
@@ -219,6 +220,12 @@ export async function buildGenerateQuizInput(params: {
             const family = subFamily?.family ?? comp.families[0] ?? null;
 
             if (!family) {
+                console.warn("[buildGenerateQuizInput] skipping competency without family", {
+                    userJobId,
+                    jobId: job.id,
+                    competencyId: comp.id,
+                    competencySlug: comp.slug,
+                });
                 continue;
             }
 
@@ -239,7 +246,7 @@ export async function buildGenerateQuizInput(params: {
         }
     }
 
-    // 3) Charger les 5 derniers quizzes complétés pour ce UserJob
+    // 3) Charger l'historique récent de quizzes complétés pour ce UserJob
     const userQuizzes = await prisma.userQuiz.findMany({
         where: {
             userJobId: userJob.id,
@@ -248,7 +255,7 @@ export async function buildGenerateQuizInput(params: {
         orderBy: {
             completedAt: "desc",
         },
-        take: 5,
+        take: RECENT_COMPLETED_QUIZ_HISTORY_LIMIT,
         include: {
             quiz: {
                 include: {

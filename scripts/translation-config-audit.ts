@@ -1,16 +1,12 @@
 import {
     buildTranslationConfigAuditReport,
+    hasBlockingTranslationConfigAuditIssues,
     printTranslationConfigAuditSummary,
 } from "./translation-config-audit-lib";
 
 const report = buildTranslationConfigAuditReport();
 printTranslationConfigAuditSummary(report);
 
-const hasIssues =
-    report.configErrors.length > 0 ||
-    report.missingUuidBackedCandidates.length > 0 ||
-    report.blockedBySchemaCandidates.length > 0;
-
-if (hasIssues) {
+if (hasBlockingTranslationConfigAuditIssues(report)) {
     process.exit(1);
 }

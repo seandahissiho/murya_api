@@ -260,3 +260,10 @@ export const printTranslationConfigAuditSummary = (
         }
     }
 };
+
+export const hasBlockingTranslationConfigAuditIssues = (
+    report: TranslationConfigAuditReport,
+) =>
+    report.configErrors.length > 0
+    || report.missingUuidBackedCandidates.length > 0
+    || report.blockedBySchemaCandidates.length > 0;

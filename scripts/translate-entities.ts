@@ -1,23 +1,47 @@
 import "dotenv/config";
 
 import { Command } from "commander";
-import {z} from "zod";
+import { z } from "zod";
 import { prisma } from "../src/config/db";
 import { upsertTranslationsBulk } from "../src/i18n/upsert";
-import {litellmClient} from "../src/mci/llm/litellm-adapter";
+import { litellmClient } from "../src/mci/llm/litellm-adapter";
 import { ENTITY_CONFIGS, EntityConfig } from "./i18n-translation-config";
 import {
     buildTranslationConfigAuditReport,
+    hasBlockingTranslationConfigAuditIssues,
     printTranslationConfigAuditSummary,
 } from "./translation-config-audit-lib";
+import {
+    collectTranslationCoverage,
+    printTranslationCoverageReport,
+} from "./translation-coverage-lib";
+import {
+    planTranslationTasks,
+    resolveDetectionLanguageAliases,
+    type TranslationSelectionMode,
+    type TranslationTask,
+    validateBatchTranslations,
+} from "./translate-entities-lib";
 
-type TranslationTask = {
-    key: string;
-    entity: string;
-    entityId: string;
-    field: string;
-    langCode: string;
-    text: string;
+type TranslationBatchStats = {
+    processed: number;
+    prepared: number;
+    persisted: number;
+    coverageGapKeys: Set<string>;
+};
+
+type FrancModule = {
+    franc: (value: string) => string;
+};
+
+const dynamicImport = new Function(
+    "specifier",
+    "return import(specifier)",
+) as (specifier: string) => Promise<FrancModule>;
+
+const loadFrancDetector = async () => {
+    const { franc } = await dynamicImport("franc");
+    return (value: string) => franc(value);
 };
 
 const program = new Command();
@@ -25,17 +49,21 @@ program
     .option("--langs <codes>", "Target languages, comma-separated", "en,fr")
     .option("--only <entities>", "Only these entities (comma-separated)")
     .option("--batch-size <n>", "DB batch size", "200")
-    .option("--translate-batch <n>", "OpenAI batch size", "20")
+    .option("--translate-batch <n>", "Translation batch size", "5")
     .option("--dry-run", "Show what would be translated without writing")
-    .option("--force", "Translate and upsert even if translations already exist")
-    .option("--model <name>", "OpenAI model override")
+    .option("--force", "Translate and upsert the full selected scope")
+    .option(
+        "--repair-existing",
+        "Re-translate existing rows when stored text is clearly not in the target language",
+    )
+    .option("--model <name>", "Translation model override")
     .parse(process.argv);
 
 const options = program.opts();
 
 const targetLangs = String(options.langs)
     .split(",")
-    .map((v: string) => v.trim())
+    .map((value: string) => value.trim())
     .filter(Boolean);
 
 if (targetLangs.length === 0) {
@@ -46,15 +74,27 @@ if (targetLangs.length === 0) {
 const onlyEntities = options.only
     ? String(options.only)
           .split(",")
-          .map((v: string) => v.trim())
+          .map((value: string) => value.trim())
           .filter(Boolean)
     : null;
 
 const dbBatchSize = Math.max(1, Number.parseInt(options.batchSize, 10) || 200);
 const translateBatchSize = Math.max(1, Number.parseInt(options.translateBatch, 10) || 20);
+const dryRun = Boolean(options.dryRun);
+const selectionMode: TranslationSelectionMode = options.force
+    ? "force"
+    : options.repairExisting
+        ? "repair"
+        : "missing";
+
 const auditReport = buildTranslationConfigAuditReport();
 printTranslationConfigAuditSummary(auditReport);
 console.log("");
+
+if (hasBlockingTranslationConfigAuditIssues(auditReport)) {
+    console.error("Translation config audit failed. Refusing to translate until the coverage config is clean.");
+    process.exit(1);
+}
 
 const modelName =
     (options.model as string | undefined) ||
@@ -63,47 +103,36 @@ const modelName =
     process.env.LITELLM_CHAT_MODEL ||
     process.env.OPENAI_MODEL ||
     "murya-chat";
-
-const cleanText = (value: unknown): string => {
-    if (value === null || value === undefined) return "";
-    return String(value).trim();
-};
+const translationBatchAttempts = Math.max(
+    1,
+    Number.parseInt(process.env.TRANSLATION_BATCH_ATTEMPTS ?? "3", 10) || 3,
+);
 
 const chunk = <T,>(items: T[], size: number): T[][] => {
     const result: T[][] = [];
-    for (let i = 0; i < items.length; i += size) {
-        result.push(items.slice(i, i + size));
+    for (let index = 0; index < items.length; index += size) {
+        result.push(items.slice(index, index + size));
     }
     return result;
 };
 
+const cacheKeyForTask = (task: TranslationTask) =>
+    `${task.langCode}::${task.entity}::${task.field}::${task.text}`;
+
 const translateCache = new Map<string, string>();
 const translationResponseSchema = z.object({
-    translations: z.array(z.object({
-        id: z.string(),
-        text: z.string(),
-    })).default([]),
+    translations: z
+        .array(
+            z.object({
+                id: z.string(),
+                text: z.string(),
+            }),
+        )
+        .default([]),
 });
 
-async function translateBatch(tasks: TranslationTask[], targetLang: string): Promise<Map<string, string>> {
-    const result = new Map<string, string>();
-    const pending: TranslationTask[] = [];
-
-    for (const task of tasks) {
-        const cacheKey = `${targetLang}::${task.text}`;
-        const cached = translateCache.get(cacheKey);
-        if (cached !== undefined) {
-            result.set(task.key, cached);
-        } else {
-            pending.push(task);
-        }
-    }
-
-    if (pending.length === 0) {
-        return result;
-    }
-
-    const inputPayload = pending.map((task) => ({
+async function requestTranslationBatch(tasks: TranslationTask[], targetLang: string): Promise<Map<string, string>> {
+    const inputPayload = tasks.map((task) => ({
         id: task.key,
         text: task.text,
         field: task.field,
@@ -112,11 +141,17 @@ async function translateBatch(tasks: TranslationTask[], targetLang: string): Pro
 
     const systemPrompt =
         "You are a professional translator. Translate the text to the target language while preserving meaning, tone, punctuation, and formatting. " +
-        "Keep proper nouns, acronyms, product names, slugs, and code identifiers unchanged. If the text is already in the target language, return it unchanged.";
+        "Keep proper nouns, acronyms, product names, slugs, and code identifiers unchanged. " +
+        "If the text is already in the target language, return it unchanged.";
 
-    const userPrompt = `Target language: ${targetLang}.\n\nReturn ONLY valid JSON with the shape {\"translations\": [{\"id\": string, \"text\": string}]}.\n\nInput items:\n${JSON.stringify(
-        inputPayload,
-    )}`;
+    const userPrompt = `Target language: ${targetLang}.
+
+Return ONLY valid JSON with the shape {"translations": [{"id": string, "text": string}]}.
+Include exactly one translation object for every input id.
+Do not omit ids. Do not add ids.
+
+Input items:
+${JSON.stringify(inputPayload)}`;
 
     const response = await litellmClient.chatStructured(
         [
@@ -130,25 +165,81 @@ async function translateBatch(tasks: TranslationTask[], targetLang: string): Pro
         },
     );
 
-    const translations = response.translations ?? [];
-    for (const item of translations) {
-        if (!item?.id) continue;
-        const text = cleanText(item.text);
-        result.set(item.id, text);
+    return validateBatchTranslations(tasks, response.translations ?? []);
+}
+
+const formatBatchPreview = (tasks: TranslationTask[]) =>
+    tasks.slice(0, 3).map((task) => task.key).join(", ");
+
+async function translatePendingBatchWithFallback(
+    tasks: TranslationTask[],
+    targetLang: string,
+): Promise<Map<string, string>> {
+    let lastError: unknown;
+
+    for (let attempt = 1; attempt <= translationBatchAttempts; attempt += 1) {
+        try {
+            return await requestTranslationBatch(tasks, targetLang);
+        } catch (error) {
+            lastError = error;
+            const message = error instanceof Error ? error.message : String(error);
+            if (attempt < translationBatchAttempts) {
+                console.warn(
+                    `[translate-entities] invalid ${tasks.length}-item batch for ${targetLang} on attempt ${attempt}/${translationBatchAttempts}; retrying. Preview: ${formatBatchPreview(tasks)}. Error: ${message}`,
+                );
+            }
+        }
     }
 
-    for (const task of pending) {
-        if (!result.has(task.key)) {
-            result.set(task.key, task.text);
+    if (tasks.length > 1) {
+        const splitIndex = Math.ceil(tasks.length / 2);
+        console.warn(
+            `[translate-entities] splitting ${tasks.length}-item batch for ${targetLang} after ${translationBatchAttempts} failed attempt(s). Preview: ${formatBatchPreview(tasks)}`,
+        );
+        const left = await translatePendingBatchWithFallback(tasks.slice(0, splitIndex), targetLang);
+        const right = await translatePendingBatchWithFallback(tasks.slice(splitIndex), targetLang);
+        return new Map([...left, ...right]);
+    }
+
+    throw lastError instanceof Error
+        ? lastError
+        : new Error(`Translation batch failed for ${targetLang}.`);
+}
+
+async function translateBatch(tasks: TranslationTask[], targetLang: string): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const pending: TranslationTask[] = [];
+
+    for (const task of tasks) {
+        const cached = translateCache.get(cacheKeyForTask(task));
+        if (cached !== undefined) {
+            result.set(task.key, cached);
+        } else {
+            pending.push(task);
         }
-        const cacheKey = `${targetLang}::${task.text}`;
-        translateCache.set(cacheKey, result.get(task.key) ?? task.text);
+    }
+
+    if (pending.length === 0) {
+        return result;
+    }
+
+    const validatedTranslations = await translatePendingBatchWithFallback(pending, targetLang);
+    for (const task of pending) {
+        const translatedText = validatedTranslations.get(task.key);
+        if (!translatedText) {
+            throw new Error(`Missing validated translation for id "${task.key}".`);
+        }
+        result.set(task.key, translatedText);
+        translateCache.set(cacheKeyForTask(task), translatedText);
     }
 
     return result;
 }
 
-async function processEntity(config: EntityConfig, dryRun: boolean, force: boolean) {
+async function processEntity(
+    config: EntityConfig,
+    detectLanguage?: (text: string) => string | null,
+): Promise<TranslationBatchStats> {
     const model = (prisma as any)[config.model];
     if (!model || typeof model.findMany !== "function") {
         throw new Error(`Unknown Prisma model: ${config.model}`);
@@ -156,10 +247,13 @@ async function processEntity(config: EntityConfig, dryRun: boolean, force: boole
 
     console.log(`\n==> ${config.entity}`);
 
-    let cursor: string | undefined = undefined;
-    let processed = 0;
-    let prepared = 0;
-    let persisted = 0;
+    let cursor: string | undefined;
+    const stats: TranslationBatchStats = {
+        processed: 0,
+        prepared: 0,
+        persisted: 0,
+        coverageGapKeys: new Set<string>(),
+    };
 
     while (true) {
         const rows: any[] = await model.findMany({
@@ -176,52 +270,44 @@ async function processEntity(config: EntityConfig, dryRun: boolean, force: boole
             ),
         });
 
-        if (rows.length === 0) break;
+        if (rows.length === 0) {
+            break;
+        }
 
-        processed += rows.length;
+        stats.processed += rows.length;
         cursor = rows[rows.length - 1][config.idField];
 
         const ids = rows.map((row) => row[config.idField]);
-        const existingRows = force
-            ? []
-            : await prisma.translation.findMany({
-                  where: {
-                      entity: config.entity,
-                      entityId: { in: ids },
-                      field: { in: config.fields },
-                      langCode: { in: targetLangs },
-                  },
-                  select: { entityId: true, field: true, langCode: true },
-              });
+        const existingRows =
+            selectionMode === "force"
+                ? []
+                : await prisma.translation.findMany({
+                      where: {
+                          entity: config.entity,
+                          entityId: { in: ids },
+                          field: { in: config.fields },
+                          langCode: { in: targetLangs },
+                      },
+                      select: { entityId: true, field: true, langCode: true, value: true },
+                  });
 
-        const existing = new Set(
-            existingRows.map((row) => `${row.entityId}::${row.field}::${row.langCode}`),
-        );
-
-        const tasks: TranslationTask[] = [];
-
-        for (const row of rows) {
-            const entityId = row[config.idField];
-            for (const field of config.fields) {
-                const sourceText = cleanText(row[field]);
-                if (!sourceText) continue;
-                for (const langCode of targetLangs) {
-                    const key = `${entityId}::${field}::${langCode}`;
-                    if (!force && existing.has(key)) continue;
-                    tasks.push({
-                        key,
-                        entity: config.entity,
-                        entityId,
-                        field,
-                        langCode,
-                        text: sourceText,
-                    });
-                }
-            }
-        }
+        const { tasks, stats: planningStats } = planTranslationTasks({
+            config,
+            rows,
+            targetLangs,
+            existingRows,
+            mode: selectionMode,
+            detectLanguage,
+        });
 
         if (tasks.length === 0) {
             continue;
+        }
+
+        for (const task of tasks) {
+            if (task.closesCoverageGap) {
+                stats.coverageGapKeys.add(task.key);
+            }
         }
 
         const tasksByLang = new Map<string, TranslationTask[]>();
@@ -231,14 +317,25 @@ async function processEntity(config: EntityConfig, dryRun: boolean, force: boole
             tasksByLang.set(task.langCode, bucket);
         }
 
-        const newRows: { entity: string; entityId: string; field: string; langCode: string; value: string }[] = [];
+        const newRows: Array<{
+            entity: string;
+            entityId: string;
+            field: string;
+            langCode: string;
+            value: string;
+        }> = [];
+        let requiresUpsert = selectionMode !== "missing";
 
         for (const [langCode, langTasks] of tasksByLang.entries()) {
             const batches = chunk(langTasks, translateBatchSize);
             for (const batch of batches) {
                 const translations = await translateBatch(batch, langCode);
                 for (const task of batch) {
-                    const value = translations.get(task.key) ?? task.text;
+                    const value = translations.get(task.key);
+                    if (!value) {
+                        throw new Error(`Missing translation payload for ${task.key}.`);
+                    }
+
                     newRows.push({
                         entity: task.entity,
                         entityId: task.entityId,
@@ -246,49 +343,74 @@ async function processEntity(config: EntityConfig, dryRun: boolean, force: boole
                         langCode: task.langCode,
                         value,
                     });
+
+                    if (task.persistMode === "upsert") {
+                        requiresUpsert = true;
+                    }
                 }
             }
         }
 
+        stats.prepared += newRows.length;
+
+        const coverageGapCount = planningStats.missingTasks + planningStats.blankExistingTasks;
+        const repairCount = planningStats.repairTasks;
+        const batchSummary = [
+            `${newRows.length} translations prepared`,
+            `${coverageGapCount} coverage gap${coverageGapCount === 1 ? "" : "s"}`,
+        ];
+        if (repairCount > 0) {
+            batchSummary.push(`${repairCount} repair${repairCount === 1 ? "" : "s"}`);
+        }
         if (dryRun) {
-            prepared += newRows.length;
-            console.log(`- batch: ${rows.length} rows, ${newRows.length} translations prepared (dry-run)`);
+            console.log(`- batch: ${rows.length} rows, ${batchSummary.join(", ")} (dry-run)`);
             continue;
         }
 
-        const upsertChunks = chunk(newRows, 200);
-        for (const group of upsertChunks) {
-            if (force) {
+        const writeGroups = chunk(newRows, 200);
+        for (const group of writeGroups) {
+            if (requiresUpsert) {
                 await upsertTranslationsBulk(group);
-                persisted += group.length;
+                stats.persisted += group.length;
             } else {
                 const result = await prisma.translation.createMany({
                     data: group,
                     skipDuplicates: true,
                 });
-                persisted += result.count;
+                stats.persisted += result.count;
             }
         }
 
-        prepared += newRows.length;
         console.log(
-            `- batch: ${rows.length} rows, ${newRows.length} translations prepared, ${persisted} persisted so far`,
+            `- batch: ${rows.length} rows, ${batchSummary.join(", ")}, ${stats.persisted} persisted so far`,
         );
     }
 
     if (dryRun) {
-        console.log(`Completed ${config.entity}: ${processed} rows scanned, ${prepared} translations prepared (dry-run).`);
-        return;
+        console.log(
+            `Completed ${config.entity}: ${stats.processed} rows scanned, ${stats.prepared} translations prepared (dry-run).`,
+        );
+    } else {
+        console.log(
+            `Completed ${config.entity}: ${stats.processed} rows scanned, ${stats.prepared} translations prepared, ${stats.persisted} persisted.`,
+        );
     }
 
-    console.log(
-        `Completed ${config.entity}: ${processed} rows scanned, ${prepared} translations prepared, ${persisted} persisted.`,
-    );
+    return stats;
 }
 
+const printMissingSample = (missingCount: number, sample: string[]) => {
+    console.error(
+        `Missing translations remain (${missingCount}; showing ${sample.length}).`,
+    );
+    for (const item of sample) {
+        console.error(item);
+    }
+};
+
 async function main() {
-    const selectedConfigs = ENTITY_CONFIGS.filter((cfg) =>
-        onlyEntities ? onlyEntities.includes(cfg.entity) : true,
+    const selectedConfigs = ENTITY_CONFIGS.filter((config) =>
+        onlyEntities ? onlyEntities.includes(config.entity) : true,
     );
 
     if (selectedConfigs.length === 0) {
@@ -296,15 +418,78 @@ async function main() {
         process.exit(1);
     }
 
+    let detectLanguage: ((text: string) => string | null) | undefined;
+    if (selectionMode === "repair") {
+        const unsupportedRepairLangs = targetLangs.filter(
+            (langCode) => resolveDetectionLanguageAliases(langCode).length === 0,
+        );
+        if (unsupportedRepairLangs.length > 0) {
+            console.warn(
+                `Repair mode will skip language detection for unsupported target language codes: ${unsupportedRepairLangs.join(", ")}`,
+            );
+        }
+        detectLanguage = await loadFrancDetector();
+    }
+
     console.log(`Target languages: ${targetLangs.join(", ")}`);
     console.log(`Model: ${modelName}`);
     console.log(`DB batch size: ${dbBatchSize}`);
-    console.log(`OpenAI batch size: ${translateBatchSize}`);
-    console.log(`Dry run: ${options.dryRun ? "yes" : "no"}`);
-    console.log(`Force: ${options.force ? "yes" : "no"}`);
+    console.log(`Translation batch size: ${translateBatchSize}`);
+    console.log(`Dry run: ${dryRun ? "yes" : "no"}`);
+    console.log(`Mode: ${selectionMode}`);
+
+    const plannedCoverageGapKeys = new Set<string>();
 
     for (const config of selectedConfigs) {
-        await processEntity(config, Boolean(options.dryRun), Boolean(options.force));
+        const result = await processEntity(config, detectLanguage);
+        for (const key of result.coverageGapKeys) {
+            plannedCoverageGapKeys.add(key);
+        }
+    }
+
+    const coverageReport = await collectTranslationCoverage(selectedConfigs, {
+        targetLangs,
+        dbBatchSize,
+        limitMissing: 100,
+        includeSourceText: false,
+    });
+
+    if (dryRun) {
+        console.log("\nCurrent coverage on selected scope:");
+        printTranslationCoverageReport(coverageReport, {
+            printMissingRows: false,
+        });
+
+        const remainingMissingSample = coverageReport.entities
+            .flatMap((entity) => entity.missing)
+            .filter((row) => !plannedCoverageGapKeys.has(row.key))
+            .map((row) => `${row.entity}\t${row.entityId}\t${row.field}\t${row.langCode}`);
+        const expectedRemainingMissingCount = Math.max(
+            coverageReport.overallMissingCount - plannedCoverageGapKeys.size,
+            0,
+        );
+
+        console.log(
+            `\nDry-run expected remaining missing translations after planned writes: ${expectedRemainingMissingCount}`,
+        );
+        if (expectedRemainingMissingCount > 0) {
+            printMissingSample(expectedRemainingMissingCount, remainingMissingSample);
+            throw new Error("Dry-run verification failed: some translations would still be missing.");
+        }
+
+        console.log("Dry-run indicates complete coverage for missing translations on the selected scope.");
+        return;
+    }
+
+    console.log("\nFinal coverage on selected scope:");
+    printTranslationCoverageReport(coverageReport, {
+        printMissingRows: coverageReport.overallMissingCount > 0,
+    });
+
+    if (coverageReport.overallMissingCount > 0) {
+        throw new Error(
+            `Translation verification failed: ${coverageReport.overallMissingCount} missing translation(s) remain on the selected scope.`,
+        );
     }
 }
 
