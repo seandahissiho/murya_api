@@ -1,0 +1,89 @@
+{
+    "jobFamilyName": "BTS Ciel",
+    "resources": [
+        {
+            "title": "Murya _ Apprendre, Gagner, Réussir",
+            "description": "Exploration du projet Murya : une plateforme dédiée à l'apprentissage, la réussite et l'excellence.",
+            "type": "ARTICLE",
+            "url": "https://docs.google.com/document/d/1qzNBwvLBmr-ECKQMuLlj2Y-h0_4LDjjBl1XFpmhw19E/edit?usp=sharing",
+            "provider": "Murya",
+            "languageCode": "fr",
+            "estimatedDurationSeconds": 600,
+            "thumbnailUrl": null,
+            "relevance": "Document de référence central pour comprendre la vision et les objectifs du projet Murya.",
+            "verifiedAt": "2026-01-19",
+            "paywalled": false,
+            "jobTitle": "Technicien en Cybersécurité"
+        },
+        {
+            "title": "COMPLETE HTML AND CSS COURSE [1/71] - Course presentation",
+            "description": "Introduction to a comprehensive training course on HTML5 and CSS3. It outlines a 71-chapter program designed for beginners to learn web development from scratch, covering both the basics and advanced concepts of these core web technologies.",
+            "type": "VIDEO",
+            "url": "https://youtu.be/Y80juYcu3ZI",
+            "provider": "Graven - Développement (YouTube)",
+            "languageCode": "fr",
+            "estimatedDurationSeconds": 240,
+            "thumbnailUrl": "https://img.youtube.com/vi/Y80juYcu3ZI/hqdefault.jpg",
+            "relevance": "Permet d'acquérir les bases fondamentales en développement web (HTML/CSS), essentielles pour comprendre l'architecture web.",
+            "verifiedAt": "2026-01-19",
+            "paywalled": false,
+            "jobTitle": "Technicien en Cybersécurité"
+        },
+        {
+            "title": "iPhone 17 Pro Teardown: The Good, The Bad & The Fascinating",
+            "description": "An in-depth teardown by iFixit of the iPhone 17 Pro. The video explores the device's internal architecture, the design of the new camera bump, and highlights a unique new method for battery replacement.",
+            "type": "VIDEO",
+            "url": "https://youtu.be/sUn0_GdGDk4",
+            "provider": "iFixit (YouTube)",
+            "languageCode": "en",
+            "estimatedDurationSeconds": 600,
+            "thumbnailUrl": "https://img.youtube.com/vi/sUn0_GdGDk4/hqdefault.jpg",
+            "relevance": "Offre une vue détaillée sur le matériel et la réparabilité des terminaux mobiles modernes.",
+            "verifiedAt": "2026-01-19",
+            "paywalled": false,
+            "jobTitle": "Technicien en Cybersécurité"
+        },
+        {
+            "title": "Pourquoi et comment faire sa veille informatique / technologique ?",
+            "description": "Un guide par Tech2Tech (Mikaël) expliquant l'importance de la veille technologique pour les professionnels du secteur informatique. Il fournit des conseils pratiques et des méthodes pour rester à jour.",
+            "type": "VIDEO",
+            "url": "https://youtu.be/LZd33n8w_ts",
+            "provider": "Tech2Tech (YouTube)",
+            "languageCode": "fr",
+            "estimatedDurationSeconds": 600,
+            "thumbnailUrl": "https://img.youtube.com/vi/LZd33n8w_ts/hqdefault.jpg",
+            "relevance": "Apprend aux techniciens à maintenir leurs connaissances à jour dans un domaine en constante évolution comme la cybersécurité.",
+            "verifiedAt": "2026-01-19",
+            "paywalled": false,
+            "jobTitle": "Technicien en Cybersécurité"
+        },
+        {
+            "title": "[Épisode 54] Mise en œuvre d'un SIEM",
+            "description": "Cet épisode du podcast Le Comptoir Sécu explique comment mettre en œuvre un SIEM : les animateurs soulignent que plusieurs métiers et outils participent au Security Operations Center et décrivent comment un SIEM peut offrir plus qu’une simple case de conformité.",
+            "type": "PODCAST",
+            "url": "https://firebasestorage.googleapis.com/v0/b/murya-c861b.firebasestorage.app/o/CSEC.EP54-2020-10-04.IMPLEM_SIEM.mp4?alt=media&token=f3eac9a9-8d9d-485d-9e82-70dd9ab37bdf",
+            "provider": "Le Comptoir Sécu",
+            "languageCode": "fr",
+            "estimatedDurationSeconds": 3300,
+            "thumbnailUrl": null,
+            "relevance": "Utile pour comprendre l’implémentation et l’usage d’un SIEM, un outil central du travail des techniciens SOC.",
+            "verifiedAt": "2026-01-19",
+            "paywalled": false,
+            "jobTitle": "Technicien en Cybersécurité"
+        },
+        {
+            "title": "Sécurité des objets connectés avec Axelle Apvrille",
+            "description": "Épisode consacré à la sécurité des objets connectés avec Axelle Apvrille, explorant les vulnérabilités et les enjeux de sécurité du monde de l'IoT.",
+            "type": "PODCAST",
+            "url": "https://firebasestorage.googleapis.com/v0/b/murya-c861b.firebasestorage.app/o/NoLimiitSecu-Axelle-Apvrille.mp3?alt=media&token=72294ca1-609f-461c-8d2f-e5defa7c71ed",
+            "provider": "NoLimitSecu",
+            "languageCode": "fr",
+            "estimatedDurationSeconds": 1800,
+            "thumbnailUrl": null,
+            "relevance": "Offre une expertise sur la sécurité des terminaux et des réseaux IoT, de plus en plus présents dans les environnements surveillés par les SOC.",
+            "verifiedAt": "2026-01-19",
+            "paywalled": false,
+            "jobTitle": "Technicien en Cybersécurité"
+        }
+    ]
+}

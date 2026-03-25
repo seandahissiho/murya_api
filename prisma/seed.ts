@@ -1401,11 +1401,11 @@ function normalizeUrl(url: string): string {
 }
 
 const ARTICLE_CONTENT_FILES = [
-    'uploads/Murya_Apprendre_Gagner.md',
-    'uploads/fichier_2_ANSSI_10_regles_or_securite_numerique.md',
-    'uploads/fichier_3_PaloAlto_roles_responsabilites_SOC.md',
-    'uploads/fichier_4_Wiz_guide_SOC.md',
-    'uploads/fichier_5_ANSSI_10_regles_or_fiche_revision.md',
+    'prisma/seed_assets/Murya_Apprendre_Gagner.md',
+    'prisma/seed_assets/fichier_2_ANSSI_10_regles_or_securite_numerique.md',
+    'prisma/seed_assets/fichier_3_PaloAlto_roles_responsabilites_SOC.md',
+    'prisma/seed_assets/fichier_4_Wiz_guide_SOC.md',
+    'prisma/seed_assets/fichier_5_ANSSI_10_regles_or_fiche_revision.md',
 ];
 
 function loadArticleContents(): string[] {
@@ -1642,7 +1642,7 @@ async function main() {
 
     await seedBtsCiel();
     await seedBtsCielUsers();
-    const learningResourcesPath = resolveSeedPath('uploads/Untitled-1.json');
+    const learningResourcesPath = resolveSeedPath('prisma/seed_assets/Untitled-1.json');
     await seedLearningResourcesFromFile(learningResourcesPath);
 
     console.log('\nSeed completed ✅');
