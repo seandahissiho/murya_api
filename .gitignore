@@ -1,16 +1,39 @@
-node_modules
-# Keep environment variables out of version control
-.env
-.env.ovh
-.env.test
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
 
-/src/generated/prisma
-create_admin_user.ts
-
-.idea
-.vercel
+# Dependencies / build outputs
+node_modules/
 dist/
+coverage/
+.nyc_output/
+.vercel/
+
+# Environment files and secrets
+.env
+.env.*
+!.env.example
+!.env.ovh.example
+!.env.test.example
+.envrc
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+
+# Generated / local-only files
+src/generated/prisma/
+create_admin_user.ts
+uploads/
+artifacts/
+
+# Local database dumps
+/dump.sql
 /local_dump.sql
 /murya.dump
 /murya.sql
-/artifacts/test-timings/
