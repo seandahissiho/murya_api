@@ -45,6 +45,18 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-
 const MIN_HALF_LIFE_DAYS = 0.25;
 const MAX_HALF_LIFE_DAYS = 365;
 const SECONDS_PER_DAY = 24 * 60 * 60;
+const MASTERY_BLEND_DECAY_DAYS = 30;
+// ── Positioning phase constants ───────────────────────────────────────────────
+// Number of items per family in the positioning battery (used for shrinkage).
+const POSITIONING_ITEMS_PER_FAMILY = 10;
+// Shrinkage pseudo-count k: higher = more shrinkage towards 0.5 when n is small.
+const POSITIONING_SHRINKAGE_K = 5;
+// Neutral halfLife seed for positioning (days). Represents "no retention data yet".
+const POSITIONING_INITIAL_HALF_LIFE_DAYS = 7;
+// Per-item theta delta applied on top of the family prior (correct: +Δ, incorrect: -Δ).
+const POSITIONING_THETA_DELTA_PER_ITEM = 0.15;
+// Initial thetaVar after positioning: "informed but uncertain" (vs 1.0 for a cold start).
+const POSITIONING_INITIAL_THETA_VAR = 0.5;
 const LEAGUE_TIER_THRESHOLDS: Array<{max: number; tier: LeagueTier}> = [
     {max: 10, tier: LeagueTier.IRON},
     {max: 20, tier: LeagueTier.BRONZE},
@@ -106,6 +118,7 @@ type FamilyProgressionTargets = {
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
 const sigmoid = (x: number) => 1 / (1 + Math.exp(-x));
+const logit = (p: number) => Math.log(p / (1 - p));
 
 const getTranslatedValue = (
     translations: Map<string, string>,
@@ -297,6 +310,9 @@ const buildCompetencyAggregates = (resolvedAnswers: ResolvedAnswer[]) => {
 const getAdaptiveIrtLearningRate = (thetaVar: number) =>
     clamp(IRT_LEARNING_RATE * Math.sqrt(Math.max(thetaVar, 0)), MIN_IRT_LEARNING_RATE, IRT_LEARNING_RATE);
 
+const getMasteryBlendWeight = (daysSinceStart: number) =>
+    clamp(Math.exp(-Math.max(daysSinceStart, 0) / MASTERY_BLEND_DECAY_DAYS), 0, 1);
+
 const computeNextHalfLifeDays = (
     currentHalfLifeDays: number,
     pSession: number,
@@ -320,7 +336,7 @@ const computeNextHalfLifeDays = (
         const elapsedFactor = clamp(elapsedDays / currentHalfLife, 0, 2);
         multiplier = 1.15 + Math.max(retentionGap, 0) * 0.6 + elapsedFactor * 0.15;
     } else if (pSession >= 0.5) {
-        multiplier = 1 + retentionGap * 0.25;
+        multiplier = Math.max(1, 1 + retentionGap * 0.25);
     } else {
         multiplier = 0.7 - Math.max(expectedRetention - pSession, 0) * 0.4;
     }
@@ -393,15 +409,6 @@ const getLeagueHistoryReason = (
     previousTier: LeagueTier | null | undefined,
     nextTier: LeagueTier,
 ) => (getLeagueTierRank(nextTier) >= getLeagueTierRank(previousTier) ? "PROMOTED" : "DEMOTED");
-
-export const __userJobsInternals = {
-    getTimeBonusPoints,
-    getAdaptiveIrtLearningRate,
-    computeNextHalfLifeDays,
-    computeFamilyKiviatScores,
-    resolveLeagueFromRadarRows,
-    getLeagueHistoryReason,
-};
 
 async function resolveJobOrFamilyId(targetId: string) {
     const isUuid = UUID_REGEX.test(targetId);
@@ -1970,6 +1977,9 @@ const getTargetForProgressionLevel = (
 
 const computeCompetencyRating = (masteryNow: number, targetScore0to5: number | null) => {
     const mastery = clamp(masteryNow ?? 0, 0, 1);
+    if (targetScore0to5 !== null && targetScore0to5 <= 0) {
+        return CompetencyRating.MOYEN;
+    }
     if (targetScore0to5 && targetScore0to5 > 0) {
         const expected = clamp(targetScore0to5 / 5, 0.1, 0.95);
         const ratio = mastery / expected;
@@ -2953,17 +2963,21 @@ const resolveFamilyProgressionLevel = (
     if (!targets) {
         return null;
     }
-    if (radarScore0to5 <= targets.beginner) {
+    if (radarScore0to5 < targets.beginner) {
         return JobProgressionLevel.BEGINNER;
     }
-    if (radarScore0to5 <= targets.junior) {
+    if (radarScore0to5 < targets.junior) {
         return JobProgressionLevel.JUNIOR;
     }
-    if (radarScore0to5 <= targets.mid) {
+    if (radarScore0to5 < targets.mid) {
         return JobProgressionLevel.MIDLEVEL;
     }
     return JobProgressionLevel.SENIOR;
 };
+
+// NOTE: __userJobsInternals is declared after the positioning-phase helpers
+// (deriveFamilyThetaPrior etc.) because some of them are const arrow functions
+// that are not hoisted and must therefore be in scope at the declaration site.
 
 async function upsertRadarRows(
     tx: any,
@@ -3165,6 +3179,305 @@ async function persistLeagueState(
     return tierChanged;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Positioning phase helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+type PositioningBatteryItem = {
+    questionId: string;
+    competencyId: string;
+    familyIds: string[];
+    isCorrect: boolean;
+};
+
+/**
+ * Loads every answer from all completed POSITIONING quizzes for a given userJob.
+ * Returns a flat list enriched with competencyId and the competency's family IDs.
+ */
+async function loadCompletedPositioningBattery(
+    tx: any,
+    userJobId: string,
+): Promise<PositioningBatteryItem[]> {
+    const completedPositioningQuizzes = await tx.userQuiz.findMany({
+        where: {
+            userJobId,
+            type: QuizType.POSITIONING,
+            status: UserQuizStatus.COMPLETED,
+            isActive: true,
+        },
+        select: {id: true},
+    });
+
+    if (!completedPositioningQuizzes.length) {
+        return [];
+    }
+
+    const quizIds = completedPositioningQuizzes.map((uq: any) => uq.id);
+    const answers = await tx.userQuizAnswer.findMany({
+        where: {userQuizId: {in: quizIds}},
+        select: {
+            questionId: true,
+            isCorrect: true,
+            question: {
+                select: {
+                    competencyId: true,
+                    competency: {select: {families: {select: {id: true}}}},
+                },
+            },
+        },
+    });
+
+    return answers.map((answer: any) => ({
+        questionId: answer.questionId,
+        competencyId: answer.question?.competencyId ?? '',
+        familyIds: answer.question?.competency?.families?.map((f: any) => f.id) ?? [],
+        isCorrect: answer.isCorrect,
+    })).filter((item: PositioningBatteryItem) => item.competencyId);
+}
+
+/**
+ * Derives a theta prior for a competency family from the positioning battery.
+ *
+ * Formula (Bayesian shrinkage towards 0.5):
+ *   accuracy  = correct / n
+ *   shrinkage = n / (n + k)         k = POSITIONING_SHRINKAGE_K = 5
+ *   p_f       = 0.5 + shrinkage × (accuracy − 0.5)
+ *   theta_f   = logit(clamp(p_f, 0.1, 0.9))
+ *
+ * With n = 10 items per family and k = 5:
+ *   shrinkage = 10/15 ≈ 0.667
+ *   100% correct → p_f ≈ 0.833 → theta_f ≈ 1.61
+ *     0% correct → p_f ≈ 0.167 → theta_f ≈ -1.61
+ */
+const deriveFamilyThetaPrior = (correctCount: number, totalItems: number): number => {
+    if (totalItems <= 0) {
+        return 0;
+    }
+    const accuracy = correctCount / totalItems;
+    const shrinkage = totalItems / (totalItems + POSITIONING_SHRINKAGE_K);
+    const p = clamp(0.5 + shrinkage * (accuracy - 0.5), 0.1, 0.9);
+    return logit(p);
+};
+
+/**
+ * Seeds UserJobCompetency rows for all competencies encountered in the battery.
+ *
+ * For each competency c belonging to family f:
+ *   theta_c = theta_f + delta_c
+ *   delta_c = +POSITIONING_THETA_DELTA_PER_ITEM  if the positioning item was correct
+ *             −POSITIONING_THETA_DELTA_PER_ITEM  if incorrect
+ *              0                                  if no positioning item exists
+ *
+ * Sets thetaVar = POSITIONING_INITIAL_THETA_VAR (0.5) to reflect "informed but uncertain".
+ * Sets halfLifeDays = POSITIONING_INITIAL_HALF_LIFE_DAYS (7) as a neutral starting point
+ * (the positioning measures level, not retention).
+ */
+async function seedCompetenciesFromPositioning(
+    tx: any,
+    userJobId: string,
+    battery: PositioningBatteryItem[],
+    familyThetaPriors: Map<string, number>,
+    bRefValues: Map<string, number[]>,
+    completedAt: Date,
+): Promise<void> {
+    if (!battery.length) {
+        return;
+    }
+
+    // Build theta_c for each competency (last item for a given competency wins).
+    const thetaByCompetency = new Map<string, number>();
+    for (const item of battery) {
+        if (thetaByCompetency.has(item.competencyId)) {
+            continue;
+        }
+        // Use the highest-magnitude family prior as the representative prior for this competency.
+        const familyTheta = item.familyIds.reduce((best: number, familyId: string) => {
+            const t = familyThetaPriors.get(familyId) ?? 0;
+            return Math.abs(t) > Math.abs(best) ? t : best;
+        }, 0);
+        const delta = item.isCorrect
+            ? POSITIONING_THETA_DELTA_PER_ITEM
+            : -POSITIONING_THETA_DELTA_PER_ITEM;
+        thetaByCompetency.set(item.competencyId, familyTheta + delta);
+    }
+
+    const competencyIds = Array.from(thetaByCompetency.keys());
+    if (!competencyIds.length) {
+        return;
+    }
+
+    const existingUjcs = await tx.userJobCompetency.findMany({
+        where: {userJobId, competencyId: {in: competencyIds}},
+        select: {id: true, competencyId: true},
+    });
+    const existingByCompetencyId = new Map<string, string>(
+        existingUjcs.map((ujc: any) => [ujc.competencyId, ujc.id]),
+    );
+
+    for (const competencyId of competencyIds) {
+        const theta = thetaByCompetency.get(competencyId) ?? 0;
+        const bRef = computeMedian(bRefValues.get(competencyId) ?? []);
+        const masteryNow = sigmoid(theta - bRef);
+        const mastery30d = masteryNow * Math.pow(2, -30 / POSITIONING_INITIAL_HALF_LIFE_DAYS);
+
+        const existingId = existingByCompetencyId.get(competencyId);
+        if (existingId) {
+            await tx.userJobCompetency.update({
+                where: {id: existingId},
+                data: {
+                    theta,
+                    thetaVar: POSITIONING_INITIAL_THETA_VAR,
+                    thetaUpdatedAt: completedAt,
+                    halfLifeDays: POSITIONING_INITIAL_HALF_LIFE_DAYS,
+                    lastPracticedAt: completedAt,
+                    hlrUpdatedAt: completedAt,
+                    masteryNow,
+                    mastery30d,
+                },
+            });
+        } else {
+            await tx.userJobCompetency.create({
+                data: {
+                    userJobId,
+                    competencyId,
+                    theta,
+                    thetaVar: POSITIONING_INITIAL_THETA_VAR,
+                    thetaUpdatedAt: completedAt,
+                    halfLifeDays: POSITIONING_INITIAL_HALF_LIFE_DAYS,
+                    lastPracticedAt: completedAt,
+                    hlrUpdatedAt: completedAt,
+                    masteryNow,
+                    mastery30d,
+                    currentScore: 0,
+                    maxScore: 0,
+                    percentage: 0,
+                    attemptsCount: 0,
+                    bestScore: 0,
+                },
+            });
+        }
+    }
+}
+
+/**
+ * Orchestrates the end-of-positioning initialisation.
+ *
+ * Called once, after the last POSITIONING quiz is submitted. Steps:
+ *  1. Load the full positioning battery (all completed POSITIONING answers).
+ *  2. Aggregate correct counts per family; derive one theta prior per family
+ *     via Bayesian shrinkage (deriveFamilyThetaPrior).
+ *  3. Seed each competency's theta / thetaVar / halfLife / masteryNow / mastery30d.
+ *  4. Compute UserJobKiviat rows from the seeded mastery values (masteryBlendWeight = 1,
+ *     i.e. full weight on masteryNow — no retention discount yet).
+ *  5. Determine and persist the initial league tier.
+ */
+async function finalizePositioningPhase(
+    tx: any,
+    resolvedUserJob: any,
+    updatedUserQuizId: string,
+    effectiveJobIds: string[],
+    completedAt: Date,
+): Promise<{radarRows: any[]; nextTier: LeagueTier; nextLeaguePoints: number}> {
+    // 1. Load the complete positioning battery.
+    const battery = await loadCompletedPositioningBattery(tx, resolvedUserJob.id);
+
+    // 2. Aggregate correct/total per family.
+    const correctByFamily = new Map<string, number>();
+    const totalByFamily = new Map<string, number>();
+    for (const item of battery) {
+        for (const familyId of item.familyIds) {
+            correctByFamily.set(familyId, (correctByFamily.get(familyId) ?? 0) + (item.isCorrect ? 1 : 0));
+            totalByFamily.set(familyId, (totalByFamily.get(familyId) ?? 0) + 1);
+        }
+    }
+
+    // 3. Derive theta priors per family.
+    const familyThetaPriors = new Map<string, number>();
+    for (const [familyId, total] of totalByFamily.entries()) {
+        const correct = correctByFamily.get(familyId) ?? 0;
+        familyThetaPriors.set(familyId, deriveFamilyThetaPrior(correct, total));
+    }
+
+    // 4. Gather bRef values for all competencies encountered in the battery.
+    const allCompetencyIds = Array.from(new Set(battery.map((item) => item.competencyId)));
+    const bRefValues = new Map<string, number[]>();
+    if (allCompetencyIds.length) {
+        const questions = await tx.quizQuestion.findMany({
+            where: {competencyId: {in: allCompetencyIds}},
+            select: {competencyId: true, irtB: true},
+        });
+        for (const q of questions) {
+            const existing = bRefValues.get(q.competencyId) ?? [];
+            existing.push(Number(q.irtB ?? 0));
+            bRefValues.set(q.competencyId, existing);
+        }
+    }
+
+    // 5. Seed competencies from the positioning priors.
+    await seedCompetenciesFromPositioning(
+        tx, resolvedUserJob.id, battery, familyThetaPriors, bRefValues, completedAt,
+    );
+
+    // 6. Compute Kiviat using the standard pipeline, but with masteryBlendWeight = 1
+    //    (full masteryNow weight — no retention decay after a single positioning session).
+    const {families, competencyIdsByFamily, targetValuesByFamily} = await loadRelevantFamilyContext(
+        tx, resolvedUserJob, effectiveJobIds,
+    );
+    const masteryByAllCompetencyId = await loadMasteryByAllCompetencyId(
+        tx, resolvedUserJob.id, families, competencyIdsByFamily,
+    );
+    const radarRows = await upsertRadarRows(tx, {
+        families,
+        competencyIdsByFamily,
+        masteryByAllCompetencyId,
+        masteryBlendWeight: 1,
+        targetValuesByFamily,
+        resolvedUserJobId: resolvedUserJob.id,
+        updatedUserQuizId,
+        completedAt,
+    });
+
+    // 7. Determine and persist the initial league tier.
+    const {nextTier, nextLeaguePoints} = resolveLeagueFromRadarRows(radarRows);
+    await applyCompetencyRatingsAndHistories(tx, {
+        resolvedUserJobId: resolvedUserJob.id,
+        nextTier,
+        tierChanged: resolvedUserJob.leagueTier !== nextTier,
+        ratingInputs: new Map(),
+        competencyFamilyIdsById: new Map(),
+        targetValuesByFamily,
+        pendingHistoryCreates: [],
+    });
+    await persistLeagueState(tx, {
+        resolvedUserJobId: resolvedUserJob.id,
+        previousTier: resolvedUserJob.leagueTier,
+        previousPoints: resolvedUserJob.leaguePoints ?? 0,
+        nextTier,
+        nextLeaguePoints,
+        completedAt,
+    });
+
+    return {radarRows, nextTier, nextLeaguePoints};
+}
+
+export const __userJobsInternals = {
+    getTimeBonusPoints,
+    getAdaptiveIrtLearningRate,
+    computeNextHalfLifeDays,
+    getMasteryBlendWeight,
+    computeFamilyKiviatScores,
+    computeCompetencyRating,
+    resolveFamilyProgressionLevel,
+    resolveLeagueFromRadarRows,
+    getLeagueHistoryReason,
+    // Positioning-phase internals (exported for unit tests)
+    logit,
+    deriveFamilyThetaPrior,
+    loadCompletedPositioningBattery,
+    seedCompetenciesFromPositioning,
+    finalizePositioningPhase,
+};
+
 async function applyCompetencyAndLeagueUpdates(
     tx: any,
     {
@@ -3226,7 +3539,7 @@ async function applyCompetencyAndLeagueUpdates(
     const daysSinceStart = resolvedUserJob.createdAt
         ? (completedAt.getTime() - new Date(resolvedUserJob.createdAt).getTime()) / (1000 * 60 * 60 * 24)
         : 0;
-    const masteryBlendWeight = clamp(1 - daysSinceStart / 30, 0, 1);
+    const masteryBlendWeight = getMasteryBlendWeight(daysSinceStart);
 
     const radarRows = await upsertRadarRows(tx, {
         families,
@@ -3428,21 +3741,54 @@ export const saveQuizAnswersAndComplete = async (
             createdAt: completedAt,
         });
 
-        const {
-            radarRows,
-            nextTier,
-            nextLeaguePoints,
-        } = await applyCompetencyAndLeagueUpdates(tx, {
-            quiz,
-            updatedUserQuiz,
-            resolvedUserJob,
-            effectiveJobIds,
-            items,
-            resolvedAnswers,
-            resolvedByQuestionId,
-            completedAt,
-            competencyFamilyIdsById,
-        });
+        let radarRows: any[];
+        let nextTier: LeagueTier;
+        let nextLeaguePoints: number;
+
+        if (userQuiz.type === QuizType.POSITIONING) {
+            // Count remaining POSITIONING quizzes that have not yet been completed.
+            // After calling completeUserQuiz above, the current quiz is already COMPLETED,
+            // so any count > 0 here means there are still more positioning quizzes to go.
+            const remainingPositioningCount = await tx.userQuiz.count({
+                where: {
+                    userJobId: resolvedUserJob.id,
+                    type: QuizType.POSITIONING,
+                    status: {not: UserQuizStatus.COMPLETED},
+                    isActive: true,
+                },
+            });
+
+            if (remainingPositioningCount > 0) {
+                // Quizzes 1–(N-1): defer competency/league updates — return current persisted state.
+                const existingRadar = await tx.userJobKiviat.findMany({
+                    where: {userJobId: resolvedUserJob.id},
+                });
+                radarRows = existingRadar;
+                nextTier = resolvedUserJob.leagueTier ?? LeagueTier.IRON;
+                nextLeaguePoints = resolvedUserJob.leaguePoints ?? 0;
+            } else {
+                // Last positioning quiz: initialise the learner model from the full battery.
+                ({radarRows, nextTier, nextLeaguePoints} = await finalizePositioningPhase(
+                    tx,
+                    resolvedUserJob,
+                    updatedUserQuiz.id,
+                    effectiveJobIds,
+                    completedAt,
+                ));
+            }
+        } else {
+            ({radarRows, nextTier, nextLeaguePoints} = await applyCompetencyAndLeagueUpdates(tx, {
+                quiz,
+                updatedUserQuiz,
+                resolvedUserJob,
+                effectiveJobIds,
+                items,
+                resolvedAnswers,
+                resolvedByQuestionId,
+                completedAt,
+                competencyFamilyIdsById,
+            }));
+        }
 
         await updateUserJobStats(resolvedUserJob.id, completedAt, tx);
 
@@ -3730,7 +4076,6 @@ export async function getRankingForJob({jobId, from, to, lang,}: GetRankingForJo
                 b.id AS "userJobId",
                 COALESCE(CAST(SUM(uq."totalScore") AS INTEGER), 0) AS "totalScore",
                 COALESCE(CAST(SUM(uq."maxScore") AS INTEGER), 0) AS "maxScoreSum",
-                COALESCE(CAST(SUM(uq."totalScore" + uq."bonusPoints") AS INTEGER), 0) AS "diamonds",
                 COALESCE(CAST(COUNT(uq.id) AS INTEGER), 0) AS "completedQuizzes",
                 MAX(uq."completedAt") AS "lastQuizAt"
             FROM base b
@@ -3739,6 +4084,22 @@ export async function getRankingForJob({jobId, from, to, lang,}: GetRankingForJo
                 AND uq.status = 'COMPLETED'
                 ${fromFilter}
                 ${toFilter}
+            GROUP BY b.id
+        ),
+        ledger_stats AS (
+            SELECT
+                b.id AS "userJobId",
+                COALESCE(CAST(SUM(cl.delta) AS INTEGER), 0) AS "diamonds"
+            FROM base b
+            LEFT JOIN "UserQuiz" uq
+                ON uq."userJobId" = b.id
+                AND uq.status = 'COMPLETED'
+                ${fromFilter}
+                ${toFilter}
+            LEFT JOIN "CurrencyLedger" cl
+                ON cl."refType" = 'UserQuiz'
+                AND cl.currency = 'DIAMONDS'::"CurrencyType"
+                AND cl."refId" = uq.id
             GROUP BY b.id
         ),
         answer_stats AS (
@@ -3784,11 +4145,11 @@ export async function getRankingForJob({jobId, from, to, lang,}: GetRankingForJo
             u.firstname AS "firstName",
             u.lastname AS "lastName",
             u."avatarUrl" AS "profilePictureUrl",
-            COALESCE(qs."diamonds", 0) AS "diamonds",
+            COALESCE(ls."diamonds", 0) AS "diamonds",
             CAST(
                 RANK() OVER (
                     ORDER BY
-                        COALESCE(qs."diamonds", 0) DESC,
+                        COALESCE(ls."diamonds", 0) DESC,
                         b."sinceDate" ASC
                 )
                 AS INTEGER
@@ -3806,6 +4167,7 @@ export async function getRankingForJob({jobId, from, to, lang,}: GetRankingForJo
         LEFT JOIN "Job" j ON j.id = uj."jobId"
         LEFT JOIN "JobFamily" jf ON jf.id = uj."jobFamilyId"
         LEFT JOIN quiz_stats qs ON qs."userJobId" = b.id
+        LEFT JOIN ledger_stats ls ON ls."userJobId" = b.id
         LEFT JOIN answer_stats ans ON ans."userJobId" = b.id
         ORDER BY "rank" ASC;
     `;
@@ -3887,7 +4249,6 @@ async function getRankingForJobLight({jobId, from, to, lang,}: GetRankingForJobP
                 b.id AS "userJobId",
                 COALESCE(CAST(SUM(uq."totalScore") AS INTEGER), 0) AS "totalScore",
                 COALESCE(CAST(SUM(uq."maxScore") AS INTEGER), 0) AS "maxScoreSum",
-                COALESCE(CAST(SUM(uq."totalScore" + uq."bonusPoints") AS INTEGER), 0) AS "diamonds",
                 COALESCE(CAST(COUNT(uq.id) AS INTEGER), 0) AS "completedQuizzes",
                 MAX(uq."completedAt") AS "lastQuizAt"
             FROM base b
@@ -3896,6 +4257,22 @@ async function getRankingForJobLight({jobId, from, to, lang,}: GetRankingForJobP
                 AND uq.status = 'COMPLETED'
                 ${fromFilter}
                 ${toFilter}
+            GROUP BY b.id
+        ),
+        ledger_stats AS (
+            SELECT
+                b.id AS "userJobId",
+                COALESCE(CAST(SUM(cl.delta) AS INTEGER), 0) AS "diamonds"
+            FROM base b
+            LEFT JOIN "UserQuiz" uq
+                ON uq."userJobId" = b.id
+                AND uq.status = 'COMPLETED'
+                ${fromFilter}
+                ${toFilter}
+            LEFT JOIN "CurrencyLedger" cl
+                ON cl."refType" = 'UserQuiz'
+                AND cl.currency = 'DIAMONDS'::"CurrencyType"
+                AND cl."refId" = uq.id
             GROUP BY b.id
         )
         SELECT
@@ -3926,11 +4303,11 @@ async function getRankingForJobLight({jobId, from, to, lang,}: GetRankingForJobP
             u.firstname AS "firstName",
             u.lastname AS "lastName",
             u."avatarUrl" AS "profilePictureUrl",
-            COALESCE(qs."diamonds", 0) AS "diamonds",
+            COALESCE(ls."diamonds", 0) AS "diamonds",
             CAST(
                 RANK() OVER (
                     ORDER BY
-                        COALESCE(qs."diamonds", 0) DESC,
+                        COALESCE(ls."diamonds", 0) DESC,
                         b."sinceDate" ASC
                 )
                 AS INTEGER
@@ -3944,6 +4321,7 @@ async function getRankingForJobLight({jobId, from, to, lang,}: GetRankingForJobP
         LEFT JOIN "Job" j ON j.id = uj."jobId"
         LEFT JOIN "JobFamily" jf ON jf.id = uj."jobFamilyId"
         LEFT JOIN quiz_stats qs ON qs."userJobId" = b.id
+        LEFT JOIN ledger_stats ls ON ls."userJobId" = b.id
         ORDER BY "rank" ASC;
     `;
 

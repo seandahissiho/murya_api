@@ -4,7 +4,9 @@ import path from 'node:path';
 import test from 'node:test';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  CompetencyRating,
   CurrencyType,
+  JobProgressionLevel,
   LeagueTier,
   permissions_action,
   permissions_entity,
@@ -2442,12 +2444,19 @@ test('user job scoring internals adapt IRT and HLR updates using uncertainty and
       1,
       5 * 24 * 60 * 60,
     );
+  const midRecallHalfLife =
+    userJobsService.__userJobsInternals.computeNextHalfLifeDays(
+      2,
+      0.55,
+      24 * 60 * 60,
+    );
   const failedRecallHalfLife =
     userJobsService.__userJobsInternals.computeNextHalfLifeDays(2, 0, 60 * 60);
 
   assertClose(maxLearningRate, 0.1);
   assertClose(reducedLearningRate, 0.02);
   assert.ok(longLagHalfLife > shortLagHalfLife);
+  assert.ok(midRecallHalfLife >= 2);
   assert.ok(failedRecallHalfLife < 2);
 });
 
@@ -2466,4 +2475,47 @@ test('user job scoring internals distinguish promotions from demotions in league
     ),
     'DEMOTED',
   );
+});
+
+test('user job scoring internals keep mastery blending smooth after day 30', () => {
+  const dayZeroWeight =
+    userJobsService.__userJobsInternals.getMasteryBlendWeight(0);
+  const dayThirtyWeight =
+    userJobsService.__userJobsInternals.getMasteryBlendWeight(30);
+  const dayThirtyOneWeight =
+    userJobsService.__userJobsInternals.getMasteryBlendWeight(31);
+
+  assertClose(dayZeroWeight, 1);
+  assert.ok(dayThirtyWeight > 0.36 && dayThirtyWeight < 0.37);
+  assert.ok(dayThirtyOneWeight > 0);
+  assert.ok(dayThirtyOneWeight < dayThirtyWeight);
+});
+
+test('user job scoring internals promote family levels at exact thresholds', () => {
+  const targets = {
+    beginner: 1.5,
+    junior: 2.5,
+    mid: 3.5,
+    senior: 4.5,
+  };
+
+  assert.equal(
+    userJobsService.__userJobsInternals.resolveFamilyProgressionLevel(1.5, targets),
+    JobProgressionLevel.JUNIOR,
+  );
+  assert.equal(
+    userJobsService.__userJobsInternals.resolveFamilyProgressionLevel(2.5, targets),
+    JobProgressionLevel.MIDLEVEL,
+  );
+  assert.equal(
+    userJobsService.__userJobsInternals.resolveFamilyProgressionLevel(3.5, targets),
+    JobProgressionLevel.SENIOR,
+  );
+});
+
+test('user job scoring internals treat zero targets as neutral ratings', () => {
+  const rating =
+    userJobsService.__userJobsInternals.computeCompetencyRating(0.12, 0);
+
+  assert.equal(rating, CompetencyRating.MOYEN);
 });
