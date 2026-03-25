@@ -37,3 +37,11 @@ artifacts/
 /local_dump.sql
 /murya.dump
 /murya.sql
+
+# Internal working documents
+/audit-timezone-dates.docx
+/cost_model_google_mvp.xlsx
+/rapport-analyse-tests.md
+/review-backend.md
+/review-backend-v2.md
+/review-backend-v3.md
